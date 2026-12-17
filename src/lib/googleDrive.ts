@@ -328,3 +328,16 @@ export async function uploadVideoToDrive(params: {
 
   return res;
 }
+
+export async function uploadPhotoToDrive(params: {
+  accessToken: string;
+  blob: Blob;
+  fileName: string;
+  folderId?: string;
+  dateInput?: string | Date;
+  useDailyFolder?: boolean;
+  description?: string;
+}): Promise<DriveUploadResult> {
+  return uploadVideoToDrive(params);
+}
+

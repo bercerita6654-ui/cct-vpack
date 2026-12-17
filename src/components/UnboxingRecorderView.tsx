@@ -16,6 +16,7 @@ import {
   Trash2,
   Video,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   LocalUnboxingRecord,
@@ -42,6 +43,17 @@ import {
   resolveRecordingProfile,
   setStoredCameraQuality,
 } from '../lib/cameraQuality';
+import {
+  captureFrameDataUrl,
+  CaptureImageFormat,
+  CapturePreferences,
+  CaptureSourceOption,
+  downloadDataUrl,
+  formatOrderPhotoFileName,
+  getImageExtensionFromDataUrl,
+  getStoredCapturePrefs,
+  setStoredCapturePrefs,
+} from '../lib/capturePhoto';
 import { CameraCanvasFeed } from './CameraCanvasFeed';
 
 interface UnboxingRecorderViewProps {
@@ -132,6 +144,10 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
     getStoredCameraQuality()
   );
   const [mainStreamInfo, setMainStreamInfo] = useState<ActiveCameraStreamInfo | null>(null);
+  const [capturePrefs, setCapturePrefs] = useState<CapturePreferences>(() =>
+    getStoredCapturePrefs('unboxing')
+  );
+  const [previewSnapshot, setPreviewSnapshot] = useState<SnapshotRecord | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -167,6 +183,14 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
     () => resolveRecordingProfile(qualityPreset, mainStreamInfo),
     [qualityPreset, mainStreamInfo]
   );
+
+  const updateCapturePrefs = (patch: Partial<CapturePreferences>) => {
+    setCapturePrefs((prev) => {
+      const next = { ...prev, ...patch };
+      setStoredCapturePrefs(next, 'unboxing');
+      return next;
+    });
+  };
 
   const activeCameras = useMemo(() => cameras.filter((c) => c.isActive), [cameras]);
 
@@ -448,6 +472,14 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
       return;
     }
 
+    if (capturePrefs.mode === 'photo' && !isRecording) {
+      setActiveOrderNumber(targetCode);
+      setScanInput('');
+      await captureUnboxingPhoto(targetCode, { saveStandaloneLocal: true });
+      scanInputRef.current?.focus();
+      return;
+    }
+
     if (isRecording) {
       if (targetCode.toLowerCase() === activeOrderNumber.trim().toLowerCase()) {
         setStatusBanner(
@@ -555,26 +587,109 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
     startUnboxingRecording(orderNum);
   };
 
-  const handleCaptureSnapshot = () => {
-    if (!compositorCanvasRef.current || !activeOrderNumber) return;
-    drawUnboxingCompositorFrame(
-      compositorCanvasRef.current,
-      mainCanvasRef.current,
-      resolvedPipCamera ? pipCanvasRef.current : null
-    );
-    const dataUrl = compositorCanvasRef.current.toDataURL('image/jpeg', 0.85);
+  const captureUnboxingPhoto = async (
+    explicitOrderCode?: string,
+    options?: { saveStandaloneLocal?: boolean }
+  ) => {
+    const capture = captureFrameDataUrl({
+      compositorCanvas: compositorCanvasRef.current,
+      mainCanvas: mainCanvasRef.current,
+      secondaryCanvas: resolvedPipCamera ? pipCanvasRef.current : null,
+      drawDualFrame: drawUnboxingCompositorFrame,
+      source: capturePrefs.source,
+      format: capturePrefs.format,
+      targetWidth: recordingProfile.width,
+      targetHeight: recordingProfile.height,
+    });
+
+    if (!capture) {
+      setStatusBanner('Kamera unboxing belum siap untuk mengambil foto.');
+      return;
+    }
+
+    const targetCode = (
+      explicitOrderCode ||
+      activeOrderNumber.trim() ||
+      scanInput.trim() ||
+      `UNBOX-FOTO-${new Date()
+        .toLocaleTimeString('id-ID', { hour12: false })
+        .replace(/[:.]/g, '')}`
+    ).trim();
+
+    const sourceLabel =
+      capture.usedSource === 'secondary' && resolvedPipCamera
+        ? resolvedPipCamera.code
+        : capture.usedSource === 'dual' && resolvedPipCamera
+        ? `${resolvedMainCamera.code} + ${resolvedPipCamera.code}`
+        : resolvedMainCamera.code;
+
+    const nowIso = new Date().toISOString();
     const snap: SnapshotRecord = {
-      id: `usnap_${Date.now()}`,
-      orderNumber: activeOrderNumber,
-      elapsedSec: elapsedRef.current,
-      capturedAtIso: new Date().toISOString(),
-      sourceLabel: resolvedMainCamera.code,
-      dataUrl,
+      id: `usnap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      orderNumber: targetCode,
+      elapsedSec: isRecording ? elapsedRef.current : 0,
+      capturedAtIso: nowIso,
+      sourceLabel,
+      dataUrl: capture.dataUrl,
     };
+
+    const nextIdx = sessionSnapshots.length + 1;
+    if (capturePrefs.autoDownload) {
+      const ext = getImageExtensionFromDataUrl(snap.dataUrl, capturePrefs.format);
+      downloadDataUrl(
+        snap.dataUrl,
+        formatOrderPhotoFileName(targetCode, nextIdx, ext, nowIso, 'UNBOXING')
+      );
+    }
+
     setSessionSnapshots((prev) => [...prev, snap]);
+
+    // When NOT recording, persist local photo documentation straight to IndexedDB (never Drive)
+    if (!isRecording && (options?.saveStandaloneLocal || capturePrefs.mode === 'photo' || explicitOrderCode || activeOrderNumber.trim() || scanInput.trim())) {
+      const existingPhotoRec = records.find(
+        (r) =>
+          !r.videoBlob &&
+          r.orderNumber.toLowerCase() === targetCode.toLowerCase() &&
+          r.recordedAtIso.slice(0, 10) === nowIso.slice(0, 10)
+      );
+
+      if (existingPhotoRec) {
+        const updatedRec: LocalUnboxingRecord = {
+          ...existingPhotoRec,
+          snapshots: [...existingPhotoRec.snapshots, snap],
+          recordedAtIso: nowIso,
+        };
+        await saveUnboxingRecord(updatedRec);
+        await refreshLocalRecords(updatedRec.id);
+      } else {
+        const newRec: LocalUnboxingRecord = {
+          id: `unbox_foto_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          orderNumber: targetCode,
+          condition: 'complete',
+          notes: 'Dokumentasi Foto / Capture Unboxing (Lokal)',
+          operatorName,
+          cameraLabel: sourceLabel,
+          durationSec: 0,
+          snapshots: [snap],
+          recordedAtIso: nowIso,
+        };
+        await saveUnboxingRecord(newRec);
+        await refreshLocalRecords(newRec.id);
+      }
+
+      setStatusBanner(
+        `Foto unboxing ${targetCode} (${sourceLabel}) tersimpan di arsip lokal perangkat.${capturePrefs.autoDownload ? ' File foto diunduh otomatis.' : ''}`
+      );
+      return;
+    }
+
     setStatusBanner(
-      `Foto bukti unboxing ${activeOrderNumber} diambil (${formatDuration(elapsedRef.current)}).`
+      `Foto bukti unboxing ${targetCode} diambil (${formatDuration(elapsedRef.current)}).`
     );
+  };
+
+  const handleCaptureSnapshot = () => {
+    void captureUnboxingPhoto();
   };
 
   const handleDeleteLocalRecord = async (rec: LocalUnboxingRecord) => {
@@ -586,36 +701,44 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
     setStatusBanner(`Rekaman unboxing lokal ${rec.orderNumber} telah dihapus.`);
   };
 
-  // Spacebar shortcut for start/stop unboxing recording
+  // Spacebar & KeyF shortcut for unboxing recording / photo capture
   const shortcutRef = useRef<{
     isRecording: boolean;
     hasOrder: boolean;
     hasPendingReview: boolean;
+    captureMode: CapturePreferences['mode'];
     onStart: () => void;
     onStop: () => void;
+    onCapturePhoto: () => void;
   }>({
     isRecording: false,
     hasOrder: false,
     hasPendingReview: false,
+    captureMode: 'video',
     onStart: () => {},
     onStop: () => {},
+    onCapturePhoto: () => {},
   });
 
   shortcutRef.current = {
     isRecording,
     hasOrder: Boolean(scanInput.trim() || activeOrderNumber.trim()),
     hasPendingReview: Boolean(pendingReview),
+    captureMode: capturePrefs.mode,
     onStart: () => {
       void handleScanOrStart();
     },
     onStop: () => {
       void handleStopForReview();
     },
+    onCapturePhoto: () => {
+      void captureUnboxingPhoto();
+    },
   };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return;
+      if (e.repeat) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (
@@ -627,9 +750,20 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
         return;
       }
       if (shortcutRef.current.hasPendingReview) return;
+
+      if (e.code === 'KeyF') {
+        e.preventDefault();
+        shortcutRef.current.onCapturePhoto();
+        return;
+      }
+
+      if (e.code !== 'Space') return;
       if (shortcutRef.current.isRecording) {
         e.preventDefault();
         shortcutRef.current.onStop();
+      } else if (shortcutRef.current.captureMode === 'photo') {
+        e.preventDefault();
+        shortcutRef.current.onCapturePhoto();
       } else if (shortcutRef.current.hasOrder) {
         e.preventDefault();
         shortcutRef.current.onStart();
@@ -700,8 +834,18 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                 type="submit"
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-sky-500 text-slate-950 rounded-lg hover:bg-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Play className="w-3.5 h-3.5" />
-                <span>{isRecording ? 'Ganti & Rekam Baru' : 'Mulai Rekam'}</span>
+                {capturePrefs.mode === 'photo' && !isRecording ? (
+                  <Camera className="w-3.5 h-3.5" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isRecording
+                    ? 'Ganti & Rekam Baru'
+                    : capturePrefs.mode === 'photo'
+                    ? 'Scan & Capture Foto'
+                    : 'Mulai Rekam'}
+                </span>
               </button>
             </div>
             {currentCodePreview && (
@@ -783,62 +927,143 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80 text-xs">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={osdWatermark}
-                onChange={(e) => {
-                  setOsdWatermark(e.target.checked);
-                  e.currentTarget.blur();
-                }}
-                disabled={isRecording}
-                className="rounded border-slate-700 bg-slate-950 accent-sky-500"
-              />
-              <span>Tampilkan watermark tanggal &amp; no. resi pada video</span>
-            </label>
+        <div className="pt-2 border-t border-slate-800/80 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="inline-flex items-center p-0.5 bg-slate-950 border border-slate-800 rounded-lg">
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => updateCapturePrefs({ mode: 'video' })}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                    capturePrefs.mode === 'video'
+                      ? 'bg-sky-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Mode Video</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => updateCapturePrefs({ mode: 'photo' })}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                    capturePrefs.mode === 'photo'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Mode Foto / Capture</span>
+                </button>
+              </div>
 
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="unboxing-quality-select"
-                className="inline-flex items-center gap-1.5 text-slate-400"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
-                <span>Kualitas Kamera:</span>
+              <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={osdWatermark}
+                  onChange={(e) => {
+                    setOsdWatermark(e.target.checked);
+                    e.currentTarget.blur();
+                  }}
+                  disabled={isRecording}
+                  className="rounded border-slate-700 bg-slate-950 accent-sky-500"
+                />
+                <span>Tampilkan watermark tanggal &amp; no. resi</span>
               </label>
-              <select
-                id="unboxing-quality-select"
-                disabled={isRecording}
-                value={qualityPreset}
-                onChange={(e) => {
-                  const next = e.target.value as CameraQualityPreset;
-                  setQualityPreset(next);
-                  setStoredCameraQuality(next);
-                  e.currentTarget.blur();
-                }}
-                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-60"
-              >
-                {CAMERA_QUALITY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="unboxing-quality-select"
+                  className="inline-flex items-center gap-1.5 text-slate-400"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Kualitas Kamera:</span>
+                </label>
+                <select
+                  id="unboxing-quality-select"
+                  disabled={isRecording}
+                  value={qualityPreset}
+                  onChange={(e) => {
+                    const next = e.target.value as CameraQualityPreset;
+                    setQualityPreset(next);
+                    setStoredCameraQuality(next);
+                    e.currentTarget.blur();
+                  }}
+                  className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-60"
+                >
+                  {CAMERA_QUALITY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
-            <span className="text-slate-400">
-              Shortcut: tekan <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded font-mono text-[11px] text-sky-300">Spasi</kbd> untuk mulai / stop &amp; review
-            </span>
+            <div className="flex items-center gap-2">
+              {isRecording && (
+                <span className="inline-flex items-center gap-2 px-3 py-1 bg-rose-950/70 border border-rose-800 rounded-lg text-xs font-mono text-rose-300 tabular-nums">
+                  <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                  REC UNBOXING · {formatDuration(elapsedSec)}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {isRecording && (
-              <span className="inline-flex items-center gap-2 px-3 py-1 bg-rose-950/70 border border-rose-800 rounded-lg text-xs font-mono text-rose-300 tabular-nums">
-                <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
-                REC UNBOXING · {formatDuration(elapsedSec)}
+          {/* Opsi Foto / Capture Unboxing (Lokal) */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/60">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 text-slate-400 font-medium">
+                <Camera className="w-3.5 h-3.5 text-sky-400" />
+                <span>Opsi Foto / Capture:</span>
               </span>
-            )}
+              <select
+                aria-label="Sumber Foto Unboxing"
+                value={capturePrefs.source}
+                onChange={(e) => {
+                  updateCapturePrefs({ source: e.target.value as CaptureSourceOption });
+                  e.currentTarget.blur();
+                }}
+                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+              >
+                <option value="dual">Dual-Kamera (Utama + PiP)</option>
+                <option value="main">Kamera Utama Saja</option>
+                {resolvedPipCamera && (
+                  <option value="secondary">Kamera Kedua (PiP) Saja</option>
+                )}
+              </select>
+              <select
+                aria-label="Format Foto Unboxing"
+                value={capturePrefs.format}
+                onChange={(e) => {
+                  updateCapturePrefs({ format: e.target.value as CaptureImageFormat });
+                  e.currentTarget.blur();
+                }}
+                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+              >
+                <option value="jpeg">Format JPG (Ringan)</option>
+                <option value="png">Format PNG (Tajam)</option>
+              </select>
+              <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={capturePrefs.autoDownload}
+                  onChange={(e) => {
+                    updateCapturePrefs({ autoDownload: e.target.checked });
+                    e.currentTarget.blur();
+                  }}
+                  className="rounded border-slate-700 bg-slate-950 accent-sky-500"
+                />
+                <span>Otomatis unduh file foto</span>
+              </label>
+            </div>
+
+            <span className="text-slate-400 font-mono text-[11px]">
+              Shortcut: <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded text-sky-300">Spasi</kbd> rekam /{' '}
+              <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded text-emerald-300">F</kbd> capture foto
+            </span>
           </div>
         </div>
 
@@ -908,7 +1133,7 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
             </div>
           )}
 
-          {/* Primary Recorder Buttons */}
+          {/* Primary Recorder & Capture Buttons */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
             <div className="flex flex-wrap items-center gap-2">
               {!isRecording ? (
@@ -917,8 +1142,16 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                   onClick={() => void handleScanOrStart()}
                   className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-sky-500 text-slate-950 rounded-lg hover:bg-sky-400 transition-colors cursor-pointer"
                 >
-                  <Play className="w-3.5 h-3.5" />
-                  <span>Mulai Rekam Unboxing</span>
+                  {capturePrefs.mode === 'photo' ? (
+                    <Camera className="w-3.5 h-3.5" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {capturePrefs.mode === 'photo'
+                      ? 'Capture & Simpan Foto'
+                      : 'Mulai Rekam Unboxing'}
+                  </span>
                 </button>
               ) : (
                 <button
@@ -927,43 +1160,71 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                   className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-rose-600 text-white rounded-lg hover:bg-rose-500 transition-colors cursor-pointer"
                 >
                   <Square className="w-3.5 h-3.5" />
-                  <span>Stop & Review (Spasi)</span>
+                  <span>Stop &amp; Review (Spasi)</span>
                 </button>
               )}
 
               <button
                 type="button"
-                disabled={!isRecording}
                 onClick={handleCaptureSnapshot}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 text-slate-200 border border-slate-700 rounded-lg hover:bg-slate-700 disabled:opacity-40 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 text-slate-100 border border-slate-700 rounded-lg hover:bg-slate-700 transition-colors cursor-pointer"
               >
-                <Camera className="w-3.5 h-3.5" />
-                <span>Ambil Foto Bukti ({sessionSnapshots.length})</span>
+                <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Ambil Foto (F) ({sessionSnapshots.length})</span>
               </button>
             </div>
 
             <div className="text-[11px] font-mono text-slate-400">
-              {records.length} video tersimpan di perangkat
+              {records.length} item tersimpan lokal
             </div>
           </div>
 
           {sessionSnapshots.length > 0 && (
-            <div className="grid grid-cols-3 gap-2 pt-2">
-              {sessionSnapshots.map((snap) => (
-                <div
-                  key={snap.id}
-                  className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
-                >
-                  <img
-                    src={snap.dataUrl}
-                    alt={`Foto unboxing ${snap.orderNumber}`}
-                    className="w-full aspect-video object-cover"
-                  />
-                  <div className="px-2 py-1 text-[10px] font-mono text-slate-400">
-                    {formatDuration(snap.elapsedSec)}
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-2">
+              {sessionSnapshots.map((snap, idx) => {
+                const ext = getImageExtensionFromDataUrl(snap.dataUrl, capturePrefs.format);
+                const fileName = formatOrderPhotoFileName(
+                  snap.orderNumber,
+                  idx + 1,
+                  ext,
+                  snap.capturedAtIso,
+                  'UNBOXING'
+                );
+                return (
+                  <div
+                    key={snap.id}
+                    className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setPreviewSnapshot(snap)}
+                      className="relative group block w-full cursor-pointer"
+                      title="Klik untuk memperbesar foto"
+                    >
+                      <img
+                        src={snap.dataUrl}
+                        alt={`Foto unboxing ${snap.orderNumber}`}
+                        className="w-full aspect-video object-cover"
+                      />
+                      <span className="absolute top-1.5 right-1.5 p-1 rounded bg-slate-950/75 text-slate-200 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <ZoomIn className="w-3 h-3" />
+                      </span>
+                    </button>
+                    <div className="px-2 py-1.5 text-[10px] font-mono text-slate-400 flex items-center justify-between gap-1">
+                      <span className="truncate">{snap.sourceLabel}</span>
+                      <button
+                        type="button"
+                        onClick={() => downloadDataUrl(snap.dataUrl, fileName)}
+                        className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 cursor-pointer shrink-0"
+                        title="Unduh foto ini"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span className="uppercase">{ext}</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1116,6 +1377,13 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                   controls
                   className="w-full aspect-video bg-slate-950 rounded-lg border border-slate-800 object-contain"
                 />
+              ) : selectedRecord.snapshots.length > 0 ? (
+                <div className="bg-slate-950 border border-slate-800 rounded-lg px-4 py-3 text-xs text-sky-300 flex items-center gap-2">
+                  <Camera className="w-4 h-4 shrink-0" />
+                  <span>
+                    Dokumentasi Foto / Capture Unboxing ({selectedRecord.snapshots.length} foto lokal)
+                  </span>
+                </div>
               ) : (
                 <div className="aspect-video bg-slate-950 border border-slate-800 rounded-lg flex items-center justify-center text-xs text-slate-500">
                   Video tidak tersedia.
@@ -1130,21 +1398,50 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
 
               {selectedRecord.snapshots.length > 0 && (
                 <div className="grid grid-cols-2 gap-2">
-                  {selectedRecord.snapshots.map((snap) => (
-                    <div
-                      key={snap.id}
-                      className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
-                    >
-                      <img
-                        src={snap.dataUrl}
-                        alt={`Bukti unboxing ${snap.orderNumber}`}
-                        className="w-full aspect-video object-cover"
-                      />
-                      <div className="px-2 py-1 text-[10px] font-mono text-slate-400">
-                        {formatDuration(snap.elapsedSec)}
+                  {selectedRecord.snapshots.map((snap, idx) => {
+                    const ext = getImageExtensionFromDataUrl(snap.dataUrl, capturePrefs.format);
+                    const fileName = formatOrderPhotoFileName(
+                      snap.orderNumber,
+                      idx + 1,
+                      ext,
+                      snap.capturedAtIso,
+                      'UNBOXING'
+                    );
+                    return (
+                      <div
+                        key={snap.id}
+                        className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setPreviewSnapshot(snap)}
+                          className="relative group block w-full cursor-pointer"
+                          title="Klik untuk memperbesar foto"
+                        >
+                          <img
+                            src={snap.dataUrl}
+                            alt={`Bukti unboxing ${snap.orderNumber}`}
+                            className="w-full aspect-video object-cover"
+                          />
+                          <span className="absolute top-1.5 right-1.5 p-1 rounded bg-slate-950/75 text-slate-200 opacity-0 group-hover:opacity-100 transition-opacity">
+                            <ZoomIn className="w-3 h-3" />
+                          </span>
+                        </button>
+                        <div className="px-2 py-1 text-[10px] font-mono text-slate-400 flex items-center justify-between gap-1">
+                          <span>{formatDuration(snap.elapsedSec)}</span>
+                          <button
+                            type="button"
+                            onClick={() => downloadDataUrl(snap.dataUrl, fileName)}
+                            className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300 cursor-pointer"
+                            title="Unduh foto"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span className="uppercase">{ext}</span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1278,6 +1575,76 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Local Unboxing Photo Preview Lightbox */}
+      {previewSnapshot && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewSnapshot(null)}
+        >
+          <div
+            className="w-full max-w-4xl bg-slate-900 border border-slate-700 rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-semibold text-slate-100">
+                  Pratinjau Foto Unboxing (Lokal) · {previewSnapshot.orderNumber}
+                </div>
+                <div className="text-xs font-mono text-slate-400">
+                  {previewSnapshot.sourceLabel} ·{' '}
+                  {new Date(previewSnapshot.capturedAtIso).toLocaleString('id-ID')}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewSnapshot(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-100 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 bg-black flex justify-center">
+              <img
+                src={previewSnapshot.dataUrl}
+                alt={`Foto unboxing ${previewSnapshot.orderNumber}`}
+                className="max-h-[70vh] w-full object-contain rounded"
+              />
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-sky-300 inline-flex items-center gap-1.5">
+                <HardDrive className="w-3.5 h-3.5" />
+                Hanya tersimpan lokal perangkat (tidak diunggah ke Google Drive)
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const ext = getImageExtensionFromDataUrl(
+                    previewSnapshot.dataUrl,
+                    capturePrefs.format
+                  );
+                  downloadDataUrl(
+                    previewSnapshot.dataUrl,
+                    formatOrderPhotoFileName(
+                      previewSnapshot.orderNumber,
+                      1,
+                      ext,
+                      previewSnapshot.capturedAtIso,
+                      'UNBOXING'
+                    )
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-sky-500 text-slate-950 rounded-lg hover:bg-sky-400 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Unduh Foto
+              </button>
             </div>
           </div>
         </div>

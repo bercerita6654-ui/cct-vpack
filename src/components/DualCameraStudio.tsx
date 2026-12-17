@@ -4,10 +4,12 @@ import {
   CheckCircle2,
   ClipboardCheck,
   CloudUpload,
+  Download,
   ExternalLink,
   Eye,
   Film,
   Flag,
+  Image as ImageIcon,
   Keyboard,
   Layers,
   PackageCheck,
@@ -21,6 +23,9 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Square,
+  Video,
+  X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   EventSource,
@@ -45,6 +50,7 @@ import {
   DriveAuthError,
   formatDailyDriveFolderName,
   formatOrderVideoFileName,
+  uploadPhotoToDrive,
   uploadVideoToDrive,
 } from '../lib/googleDrive';
 import { detectMarketplaceFromCode, getMarketplaceBadgeText } from '../lib/orderDetection';
@@ -57,6 +63,18 @@ import {
   resolveRecordingProfile,
   setStoredCameraQuality,
 } from '../lib/cameraQuality';
+import {
+  captureFrameDataUrl,
+  CaptureImageFormat,
+  CapturePreferences,
+  CaptureSourceOption,
+  dataUrlToBlob,
+  downloadDataUrl,
+  formatOrderPhotoFileName,
+  getImageExtensionFromDataUrl,
+  getStoredCapturePrefs,
+  setStoredCapturePrefs,
+} from '../lib/capturePhoto';
 import { CameraCanvasFeed } from './CameraCanvasFeed';
 
 interface DualCameraStudioProps {
@@ -178,6 +196,12 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
     getStoredCameraQuality()
   );
   const [packingStreamInfo, setPackingStreamInfo] = useState<ActiveCameraStreamInfo | null>(null);
+  const [capturePrefs, setCapturePrefs] = useState<CapturePreferences>(() =>
+    getStoredCapturePrefs('packing')
+  );
+  const [previewSnapshot, setPreviewSnapshot] = useState<SnapshotRecord | null>(null);
+  const [uploadingPhotoId, setUploadingPhotoId] = useState<string | null>(null);
+  const [photoDriveLinks, setPhotoDriveLinks] = useState<Record<string, string>>({});
 
   // Canvas & MediaRecorder refs
   const scanInputRef = useRef<HTMLInputElement | null>(null);
@@ -194,6 +218,14 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
     () => resolveRecordingProfile(qualityPreset, packingStreamInfo),
     [qualityPreset, packingStreamInfo]
   );
+
+  const updateCapturePrefs = (patch: Partial<CapturePreferences>) => {
+    setCapturePrefs((prev) => {
+      const next = { ...prev, ...patch };
+      setStoredCapturePrefs(next, 'packing');
+      return next;
+    });
+  };
 
   // Default or preferred station sync
   useEffect(() => {
@@ -538,6 +570,76 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
         }
       }
 
+      if (capturePrefs.mode === 'photo') {
+        const found = orders.find(
+          (o) => o.orderNumber.toLowerCase() === cleaned.toLowerCase()
+        );
+
+        let targetOrder: PackingOrder;
+        let targetStation: PackingStation = activeStation;
+
+        if (found) {
+          targetOrder = found;
+          const st = stations.find((s) => s.id === found.stationId);
+          if (st) {
+            targetStation = st;
+            setSelectedStationId(st.id);
+          }
+        } else {
+          const detectedPlatform = detectMarketplaceFromCode(cleaned);
+          const customerName =
+            detectedPlatform === 'Reguler' ? 'Pelanggan Umum' : `Pelanggan ${detectedPlatform}`;
+          const itemSummary = `Paket ${getMarketplaceBadgeText(cleaned)}`;
+
+          const orderId = await createPackingOrder(uid, {
+            orderNumber: cleaned,
+            customerName,
+            courier: detectedPlatform,
+            trackingNumber: cleaned,
+            itemSummary,
+            itemCount: 1,
+            station: activeStation,
+            operatorName,
+          });
+
+          targetOrder = {
+            id: orderId,
+            ownerId: uid,
+            orderNumber: cleaned,
+            customerName,
+            courier: detectedPlatform,
+            trackingNumber: cleaned,
+            itemSummary,
+            itemCount: 1,
+            stationId: activeStation.id,
+            stationCode: activeStation.code,
+            cctvChannelCode: activeStation.cctvChannelCode,
+            operatorName,
+            status: 'waiting',
+            syncStatus: 'pending',
+            syncOffsetMs: activeStation.syncOffsetMs,
+            durationSec: 0,
+            snapshotCount: 0,
+            hasLocalVideo: false,
+            localClipKey: `clip_${orderId}`,
+            driveFileId: '',
+            driveWebViewLink: '',
+            notes: '',
+            startedAtIso: '',
+            completedAtIso: '',
+          };
+        }
+
+        setOptimisticOrder(targetOrder);
+        onSelectOrder(targetOrder.id);
+        setNewOrderNumber('');
+        setShowQuickCreate(false);
+
+        await captureAndSavePhoto(targetOrder, targetStation, { completeOrder: true });
+        window.setTimeout(() => scanInputRef.current?.focus(), 20);
+        return;
+      }
+
       const found = orders.find(
         (o) => o.orderNumber.toLowerCase() === cleaned.toLowerCase()
       );
@@ -696,34 +798,180 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
     setStatusBanner(`Penanda "${label}" tersinkron pada ${formatDuration(sec)}.`);
   };
 
-  const handleCaptureSnapshot = async () => {
-    if (!activeOrder || !compositorCanvasRef.current) return;
-    // Draw latest 16:9 frames onto compositor immediately
-    const comp = compositorCanvasRef.current;
-    drawDualCompositorFrame(comp, packingCanvasRef.current, cctvCanvasRef.current);
+  const uploadSinglePhotoToDrive = async (
+    snap: SnapshotRecord,
+    order: PackingOrder | null,
+    photoIndex: number
+  ): Promise<string | null> => {
+    const token = driveToken || (await onConnectDrive());
+    if (!token) return null;
+    setUploadingPhotoId(snap.id);
+    try {
+      const ext = getImageExtensionFromDataUrl(snap.dataUrl, capturePrefs.format);
+      const fileName = formatOrderPhotoFileName(
+        snap.orderNumber,
+        photoIndex,
+        ext,
+        snap.capturedAtIso
+      );
+      const blob = dataUrlToBlob(snap.dataUrl);
+      const res = await uploadPhotoToDrive({
+        accessToken: token,
+        blob,
+        fileName,
+        dateInput: snap.capturedAtIso,
+        description: `Foto bukti capture (${snap.sourceLabel}) No. Pemesanan ${snap.orderNumber}`,
+      });
+      setPhotoDriveLinks((prev) => ({ ...prev, [snap.id]: res.webViewLink }));
+      setLastUploadedUrl(res.webViewLink);
+      if (order && !order.driveWebViewLink) {
+        await saveOrderDriveLink(order.id, {
+          status: order.status === 'flagged' ? 'flagged' : 'completed',
+          syncStatus: 'verified',
+          driveFileId: res.id,
+          driveWebViewLink: res.webViewLink,
+          notes: sessionNote || order.notes || 'Dokumentasi Foto / Capture',
+        });
+      }
+      setStatusBanner(
+        `Foto ${snap.orderNumber} berhasil diunggah ke Google Drive (${res.folderName}/${res.name}).`
+      );
+      return res.webViewLink;
+    } catch (err) {
+      if (err instanceof DriveAuthError) {
+        onDriveAuthExpired();
+        setStatusBanner('Sesi Google Drive berakhir. Hubungkan ulang akun Google untuk unggah foto.');
+      } else {
+        setStatusBanner(
+          err instanceof Error ? `Gagal mengunggah foto ke Drive: ${err.message}` : 'Gagal unggah foto.'
+        );
+      }
+      return null;
+    } finally {
+      setUploadingPhotoId(null);
+    }
+  };
 
-    const dataUrl = comp.toDataURL('image/jpeg', 0.85);
+  const captureAndSavePhoto = async (
+    targetOrder: PackingOrder | null,
+    targetStation: PackingStation | null,
+    options?: { completeOrder?: boolean }
+  ) => {
+    const capture = captureFrameDataUrl({
+      compositorCanvas: compositorCanvasRef.current,
+      mainCanvas: packingCanvasRef.current,
+      secondaryCanvas: cctvCanvasRef.current,
+      drawDualFrame: drawDualCompositorFrame,
+      source: capturePrefs.source,
+      format: capturePrefs.format,
+      targetWidth: recordingProfile.width,
+      targetHeight: recordingProfile.height,
+    });
+    if (!capture) {
+      setStatusBanner('Kamera belum siap untuk mengambil foto.');
+      return;
+    }
+
+    const stationCode = targetOrder?.stationCode || targetStation?.code || 'MEJA';
+    const cctvCode = targetOrder?.cctvChannelCode || targetStation?.cctvChannelCode || 'CCTV';
+    const sourceLabel =
+      capture.usedSource === 'main'
+        ? stationCode
+        : capture.usedSource === 'secondary'
+        ? cctvCode
+        : `${stationCode} + ${cctvCode}`;
+
+    const labelOrderNum =
+      targetOrder?.orderNumber ||
+      sanitizeOrderNumber(scanInput) ||
+      `CAPTURE-${new Date().toLocaleTimeString('id-ID', { hour12: false }).replace(/[:.]/g, '')}`;
+
+    const nowIso = new Date().toISOString();
     const snap: SnapshotRecord = {
-      id: `snap_${Date.now()}`,
-      orderNumber: activeOrder.orderNumber,
-      elapsedSec: elapsedRef.current,
-      capturedAtIso: new Date().toISOString(),
-      sourceLabel: `${activeOrder.stationCode} + ${activeOrder.cctvChannelCode}`,
-      dataUrl,
+      id: `snap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      orderNumber: labelOrderNum,
+      elapsedSec: isRecording ? elapsedRef.current : 0,
+      capturedAtIso: nowIso,
+      sourceLabel,
+      dataUrl: capture.dataUrl,
     };
 
-    await appendSnapshotToClip(activeOrder.localClipKey, activeOrder.orderNumber, snap);
+    const nextPhotoNumber = (targetOrder?.snapshotCount || 0) + sessionSnapshots.length + 1;
+
+    if (capturePrefs.autoDownload) {
+      const ext = getImageExtensionFromDataUrl(snap.dataUrl, capturePrefs.format);
+      downloadDataUrl(
+        snap.dataUrl,
+        formatOrderPhotoFileName(labelOrderNum, nextPhotoNumber, ext, nowIso)
+      );
+    }
+
     setSessionSnapshots((prev) => [...prev, snap]);
 
-    if (isRecording) {
-      await addTimelineEvent(uid, activeOrder, {
-        eventType: 'snapshot',
-        label: 'Foto bukti dual-kamera diambil',
-        elapsedSec: elapsedRef.current,
-        source: 'both',
-      });
+    if (targetOrder) {
+      await appendSnapshotToClip(targetOrder.localClipKey, targetOrder.orderNumber, snap);
+      if (isRecording) {
+        await addTimelineEvent(uid, targetOrder, {
+          eventType: 'snapshot',
+          label: `Foto bukti (${sourceLabel}) diambil`,
+          elapsedSec: elapsedRef.current,
+          source:
+            capture.usedSource === 'main'
+              ? 'packing_cam'
+              : capture.usedSource === 'secondary'
+              ? 'cctv_sync'
+              : 'both',
+        });
+      } else if (options?.completeOrder || capturePrefs.mode === 'photo') {
+        const startedAtIso = targetOrder.startedAtIso || nowIso;
+        await Promise.all([
+          updateOrderSessionProgress(targetOrder.id, {
+            status: targetOrder.status === 'flagged' ? 'flagged' : 'completed',
+            syncStatus: 'verified',
+            syncOffsetMs: targetStation?.syncOffsetMs ?? targetOrder.syncOffsetMs,
+            stationId: targetStation?.id || targetOrder.stationId,
+            stationCode,
+            cctvChannelCode: cctvCode,
+            operatorName,
+            durationSec: targetOrder.durationSec,
+            snapshotCount: (targetOrder.snapshotCount || 0) + 1,
+            hasLocalVideo: targetOrder.hasLocalVideo,
+            localClipKey: targetOrder.localClipKey,
+            notes: sessionNote || targetOrder.notes || 'Dokumentasi Foto / Capture',
+            startedAtIso,
+            completedAtIso: targetOrder.completedAtIso || nowIso,
+          }),
+          addTimelineEvent(uid, targetOrder, {
+            eventType: 'snapshot',
+            label: `Foto / capture bukti (${sourceLabel}) disimpan`,
+            elapsedSec: 0,
+            source:
+              capture.usedSource === 'main'
+                ? 'packing_cam'
+                : capture.usedSource === 'secondary'
+                ? 'cctv_sync'
+                : 'both',
+          }),
+        ]);
+
+        if (autoUploadDrive && driveToken) {
+          void uploadSinglePhotoToDrive(snap, targetOrder, nextPhotoNumber);
+        }
+      }
+      setStatusBanner(
+        `Foto bukti ${targetOrder.orderNumber} (${sourceLabel}) tersimpan.${capturePrefs.autoDownload ? ' File foto diunduh otomatis.' : ''}`
+      );
+    } else {
+      setStatusBanner(
+        `Foto capture (${sourceLabel}) diambil. Klik thumbnail untuk melihat atau mengunduh.`
+      );
     }
-    setStatusBanner(`Foto bukti untuk ${activeOrder.orderNumber} tersimpan (${formatDuration(elapsedRef.current)}).`);
+  };
+
+  const handleCaptureSnapshot = async () => {
+    await captureAndSavePhoto(activeOrder, activeStation, {
+      completeOrder: !isRecording && capturePrefs.mode === 'photo',
+    });
   };
 
   const performDriveUpload = async (
@@ -1023,15 +1271,17 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
     };
   }, []);
 
-  // Spacebar shortcut handler ref for fresh state access
+  // Spacebar (start/stop video or capture in photo mode) & 'F' key (instant photo capture) shortcuts
   const shortcutRef = useRef({
     isRecording,
     busy,
     hasPendingReview: false,
     showQuickCreate,
     canStart: false,
+    captureMode: capturePrefs.mode,
     startRecording: handleStartRecording,
     stopRecording: handleStopForReview,
+    capturePhoto: handleCaptureSnapshot,
   });
 
   shortcutRef.current = {
@@ -1045,13 +1295,14 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
         activeOrder.status !== 'completed' &&
         activeOrder.status !== 'flagged'
     ),
+    captureMode: capturePrefs.mode,
     startRecording: handleStartRecording,
     stopRecording: handleStopForReview,
+    capturePhoto: handleCaptureSnapshot,
   };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' && e.key !== ' ') return;
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const target = e.target as HTMLElement | null;
@@ -1060,6 +1311,24 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
         target === scanInputRef.current &&
         scanInputRef.current instanceof HTMLInputElement &&
         scanInputRef.current.value.trim() === '';
+
+      if (e.code === 'KeyF') {
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        const state = shortcutRef.current;
+        if (state.busy || state.hasPendingReview || state.showQuickCreate) return;
+        e.preventDefault();
+        void state.capturePhoto();
+        return;
+      }
+
+      if (e.code !== 'Space' && e.key !== ' ') return;
 
       if (
         !isEmptyScanInput &&
@@ -1080,6 +1349,9 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
           document.activeElement.blur();
         }
         void state.stopRecording();
+      } else if (state.captureMode === 'photo') {
+        e.preventDefault();
+        void state.capturePhoto();
       } else if (state.canStart) {
         e.preventDefault();
         if (document.activeElement instanceof HTMLElement && !isEmptyScanInput) {
@@ -1251,63 +1523,146 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
           </div>
         </div>
 
-        <div className="pt-2 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-4">
-            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoUploadDrive}
-                onChange={(e) => {
-                  setAutoUploadDrive(e.target.checked);
-                  e.currentTarget.blur();
-                }}
-                disabled={isRecording}
-                className="rounded border-slate-700 bg-slate-950 accent-amber-500"
-              />
-              <span>Simpan hasil video otomatis ke Google Drive</span>
-            </label>
+        <div className="pt-2 border-t border-slate-800/70 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4">
+              {/* Mode Operasional: Rekam Video vs Foto / Capture */}
+              <div className="inline-flex items-center p-0.5 bg-slate-950 border border-slate-800 rounded-lg">
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => updateCapturePrefs({ mode: 'video' })}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                    capturePrefs.mode === 'video'
+                      ? 'bg-amber-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>Mode Video</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRecording}
+                  onClick={() => updateCapturePrefs({ mode: 'photo' })}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                    capturePrefs.mode === 'photo'
+                      ? 'bg-sky-500 text-slate-950'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>Mode Foto / Capture</span>
+                </button>
+              </div>
 
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="packing-quality-select"
-                className="inline-flex items-center gap-1.5 text-slate-400"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
-                <span>Kualitas Kamera:</span>
+              <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoUploadDrive}
+                  onChange={(e) => {
+                    setAutoUploadDrive(e.target.checked);
+                    e.currentTarget.blur();
+                  }}
+                  disabled={isRecording}
+                  className="rounded border-slate-700 bg-slate-950 accent-amber-500"
+                />
+                <span>Simpan otomatis ke Google Drive</span>
               </label>
-              <select
-                id="packing-quality-select"
-                disabled={isRecording}
-                value={qualityPreset}
-                onChange={(e) => {
-                  const next = e.target.value as CameraQualityPreset;
-                  setQualityPreset(next);
-                  setStoredCameraQuality(next);
-                  e.currentTarget.blur();
-                }}
-                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-60"
-              >
-                {CAMERA_QUALITY_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <span className="text-[11px] font-mono text-emerald-400 hidden sm:inline">
-                {recordingProfile.detailLabel}
-              </span>
+
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="packing-quality-select"
+                  className="inline-flex items-center gap-1.5 text-slate-400"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Kualitas Kamera:</span>
+                </label>
+                <select
+                  id="packing-quality-select"
+                  disabled={isRecording}
+                  value={qualityPreset}
+                  onChange={(e) => {
+                    const next = e.target.value as CameraQualityPreset;
+                    setQualityPreset(next);
+                    setStoredCameraQuality(next);
+                    e.currentTarget.blur();
+                  }}
+                  className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-60"
+                >
+                  {CAMERA_QUALITY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-[11px] font-mono text-emerald-400 hidden sm:inline">
+                  {recordingProfile.detailLabel}
+                </span>
+              </div>
             </div>
+
+            <a
+              href={DEFAULT_DRIVE_FOLDER_URL}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 font-mono text-slate-400 hover:text-amber-400 transition-colors"
+            >
+              <span>Folder Harian Drive: {formatDailyDriveFolderName()}</span>
+              <ExternalLink className="w-3 h-3" />
+            </a>
           </div>
 
-          <a
-            href={DEFAULT_DRIVE_FOLDER_URL}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1 font-mono text-slate-400 hover:text-amber-400 transition-colors"
-          >
-            <span>Folder Harian Drive: {formatDailyDriveFolderName()}</span>
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          {/* Opsi Foto / Capture */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/60">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5 text-slate-400 font-medium">
+                <ImageIcon className="w-3.5 h-3.5 text-sky-400" />
+                <span>Opsi Foto / Capture:</span>
+              </span>
+              <select
+                aria-label="Sumber Foto Capture"
+                value={capturePrefs.source}
+                onChange={(e) => {
+                  updateCapturePrefs({ source: e.target.value as CaptureSourceOption });
+                  e.currentTarget.blur();
+                }}
+                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+              >
+                <option value="dual">Dual-Kamera (Meja + PiP CCTV)</option>
+                <option value="main">Kamera Meja Packing Saja</option>
+                <option value="secondary">Kamera CCTV Pengawas Saja</option>
+              </select>
+              <select
+                aria-label="Format Foto Capture"
+                value={capturePrefs.format}
+                onChange={(e) => {
+                  updateCapturePrefs({ format: e.target.value as CaptureImageFormat });
+                  e.currentTarget.blur();
+                }}
+                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+              >
+                <option value="jpeg">Format JPG (Ringan)</option>
+                <option value="png">Format PNG (Tajam)</option>
+              </select>
+              <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={capturePrefs.autoDownload}
+                  onChange={(e) => {
+                    updateCapturePrefs({ autoDownload: e.target.checked });
+                    e.currentTarget.blur();
+                  }}
+                  className="rounded border-slate-700 bg-slate-950 accent-sky-500"
+                />
+                <span>Otomatis unduh file foto</span>
+              </label>
+            </div>
+
+            <span className="text-[11px] text-slate-400 font-mono">
+              Tekan <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded text-sky-300">F</kbd> kapan saja untuk Capture Foto
+            </span>
+          </div>
         </div>
 
         {(statusBanner || uploadingDrive) && (
@@ -1469,6 +1824,20 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={busy || !activeStation}
+            onClick={handleCaptureSnapshot}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
+              !isRecording && capturePrefs.mode === 'photo'
+                ? 'bg-sky-500 text-slate-950 hover:bg-sky-400'
+                : 'bg-slate-800 text-slate-100 border border-slate-700 hover:bg-slate-700'
+            }`}
+          >
+            <Camera className="w-4 h-4" />
+            Ambil Foto (F)
+          </button>
+
           {!isRecording ? (
             <button
               type="button"
@@ -1493,7 +1862,7 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold bg-rose-600 text-white rounded-lg hover:bg-rose-500 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Square className="w-3.5 h-3.5" />
-              Stop & Review (Spasi)
+              Stop &amp; Review (Spasi)
             </button>
           )}
         </div>
@@ -1524,6 +1893,15 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy || !activeStation}
+                  onClick={handleCaptureSnapshot}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium bg-slate-800 text-slate-100 border border-slate-700 rounded-lg hover:bg-slate-700 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4 text-sky-400" />
+                  Foto / Capture
+                </button>
                 {!isRecording ? (
                   <button
                     type="button"
@@ -1541,26 +1919,15 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
                     Mulai Rekam (Spasi)
                   </button>
                 ) : (
-                  <>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleCaptureSnapshot}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium bg-slate-800 text-slate-100 border border-slate-700 rounded-lg hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Camera className="w-4 h-4" />
-                      Foto Bukti
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleStopForReview}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-emerald-600 text-white rounded-lg hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Square className="w-3.5 h-3.5" />
-                      Stop & Review (Spasi)
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleStopForReview}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium bg-emerald-600 text-white rounded-lg hover:bg-emerald-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    Stop &amp; Review (Spasi)
+                  </button>
                 )}
               </div>
             </div>
@@ -1726,29 +2093,83 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-slate-100">
-                  Foto Bukti Sesi Ini ({sessionSnapshots.length})
+                  Foto / Capture Bukti Sesi Ini ({sessionSnapshots.length})
                 </h3>
                 <span className="text-xs text-slate-400 font-mono">
-                  {activeOrder?.orderNumber}
+                  {activeOrder?.orderNumber || 'Capture Cepat'}
                 </span>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                {sessionSnapshots.map((snap) => (
-                  <div
-                    key={snap.id}
-                    className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
-                  >
-                    <img
-                      src={snap.dataUrl}
-                      alt={`Foto bukti ${snap.orderNumber}`}
-                      className="w-full aspect-video object-cover"
-                    />
-                    <div className="px-2 py-1.5 text-[11px] font-mono text-slate-400 flex justify-between">
-                      <span>{formatDuration(snap.elapsedSec)}</span>
-                      <span>Dual-Cam</span>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+                {sessionSnapshots.map((snap, idx) => {
+                  const ext = getImageExtensionFromDataUrl(snap.dataUrl, capturePrefs.format);
+                  const photoName = formatOrderPhotoFileName(
+                    snap.orderNumber,
+                    idx + 1,
+                    ext,
+                    snap.capturedAtIso
+                  );
+                  const driveUrl = photoDriveLinks[snap.id];
+                  return (
+                    <div
+                      key={snap.id}
+                      className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden flex flex-col"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setPreviewSnapshot(snap)}
+                        className="relative group block w-full cursor-pointer"
+                        title="Klik untuk memperbesar foto"
+                      >
+                        <img
+                          src={snap.dataUrl}
+                          alt={`Foto bukti ${snap.orderNumber}`}
+                          className="w-full aspect-video object-cover"
+                        />
+                        <span className="absolute top-1.5 right-1.5 p-1 rounded bg-slate-950/75 text-slate-200 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <ZoomIn className="w-3.5 h-3.5" />
+                        </span>
+                      </button>
+                      <div className="px-2 py-1.5 text-[11px] font-mono text-slate-400 flex items-center justify-between gap-1">
+                        <span className="truncate">{snap.sourceLabel}</span>
+                        <span className="uppercase text-sky-400 shrink-0">{ext}</span>
+                      </div>
+                      <div className="px-2 pb-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => downloadDataUrl(snap.dataUrl, photoName)}
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-medium bg-slate-800 text-slate-200 rounded hover:bg-slate-700 transition-colors cursor-pointer"
+                        >
+                          <Download className="w-3 h-3" />
+                          Unduh
+                        </button>
+                        {driveUrl ? (
+                          <a
+                            href={driveUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-medium bg-emerald-950/70 text-emerald-300 border border-emerald-800/70 rounded hover:bg-emerald-900/70"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            Drive
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={uploadingPhotoId === snap.id}
+                            onClick={() =>
+                              void uploadSinglePhotoToDrive(snap, activeOrder, idx + 1)
+                            }
+                            className="inline-flex items-center justify-center gap-1 px-2 py-1 text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/40 rounded hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+                            title="Unggah foto ini ke Google Drive"
+                          >
+                            <CloudUpload className="w-3 h-3" />
+                            {uploadingPhotoId === snap.id ? '...' : 'Drive'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -2040,6 +2461,92 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
                   {autoUploadDrive ? 'Simpan & Upload ke Drive' : 'Simpan Rekaman'}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Photo Preview Lightbox Modal */}
+      {previewSnapshot && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setPreviewSnapshot(null)}
+        >
+          <div
+            className="w-full max-w-4xl bg-slate-900 border border-slate-700 rounded-2xl overflow-hidden shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-sm font-semibold text-slate-100">
+                  Pratinjau Foto / Capture · {previewSnapshot.orderNumber}
+                </div>
+                <div className="text-xs font-mono text-slate-400">
+                  {previewSnapshot.sourceLabel} ·{' '}
+                  {new Date(previewSnapshot.capturedAtIso).toLocaleString('id-ID')}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewSnapshot(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-100 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 bg-black flex justify-center">
+              <img
+                src={previewSnapshot.dataUrl}
+                alt={`Foto ${previewSnapshot.orderNumber}`}
+                className="max-h-[70vh] w-full object-contain rounded"
+              />
+            </div>
+            <div className="px-5 py-3.5 border-t border-slate-800 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const idx = Math.max(
+                    1,
+                    sessionSnapshots.findIndex((s) => s.id === previewSnapshot.id) + 1
+                  );
+                  const ext = getImageExtensionFromDataUrl(
+                    previewSnapshot.dataUrl,
+                    capturePrefs.format
+                  );
+                  downloadDataUrl(
+                    previewSnapshot.dataUrl,
+                    formatOrderPhotoFileName(
+                      previewSnapshot.orderNumber,
+                      idx,
+                      ext,
+                      previewSnapshot.capturedAtIso
+                    )
+                  );
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-slate-800 text-slate-100 border border-slate-700 rounded-lg hover:bg-slate-700 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Unduh Foto
+              </button>
+              <button
+                type="button"
+                disabled={uploadingPhotoId === previewSnapshot.id}
+                onClick={() => {
+                  const idx = Math.max(
+                    1,
+                    sessionSnapshots.findIndex((s) => s.id === previewSnapshot.id) + 1
+                  );
+                  void uploadSinglePhotoToDrive(previewSnapshot, activeOrder, idx);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-amber-500 text-slate-950 rounded-lg hover:bg-amber-400 disabled:opacity-50 cursor-pointer"
+              >
+                <CloudUpload className="w-3.5 h-3.5" />
+                {uploadingPhotoId === previewSnapshot.id
+                  ? 'Mengunggah...'
+                  : 'Unggah ke Google Drive'}
+              </button>
             </div>
           </div>
         </div>
