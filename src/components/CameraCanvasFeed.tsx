@@ -1,7 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, VideoOff } from 'lucide-react';
 import { StreamSource } from '../types/packing';
 import { detectMarketplaceFromCode } from '../lib/orderDetection';
+import {
+  ActiveCameraStreamInfo,
+  buildVideoConstraints,
+  CameraQualityPreset,
+  extractCameraStreamInfo,
+  resolveFeedCanvasDimensions,
+} from '../lib/cameraQuality';
 
 const PACKING_OVERHEAD_IMG = '/src/assets/images/cctv_packing_overhead_1797472272063.jpg';
 const WAREHOUSE_AISLE_IMG = '/src/assets/images/cctv_warehouse_aisle_1797472270612.jpg';
@@ -23,6 +30,8 @@ interface CameraCanvasFeedProps {
   compact?: boolean;
   orderPrefix?: string;
   emptyOrderText?: string;
+  qualityPreset?: CameraQualityPreset;
+  onStreamInfo?: (info: ActiveCameraStreamInfo | null) => void;
 }
 
 export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
@@ -41,12 +50,18 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
   compact = false,
   orderPrefix = 'NO. PESANAN',
   emptyOrderText = 'MENUNGGU SCAN NO. PESANAN',
+  qualityPreset = 'auto',
+  onStreamInfo,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const onStreamInfoRef = useRef(onStreamInfo);
+  onStreamInfoRef.current = onStreamInfo;
+
   const [webcamStatus, setWebcamStatus] = useState<'idle' | 'active' | 'fallback'>('idle');
   const [fallbackNotice, setFallbackNotice] = useState<string>('');
+  const [streamInfo, setStreamInfo] = useState<ActiveCameraStreamInfo | null>(null);
 
   const simImageSrc =
     role === 'packing'
@@ -75,20 +90,22 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
       if (streamSource !== 'webcam') {
         setWebcamStatus('idle');
         setFallbackNotice('');
+        setStreamInfo(null);
+        onStreamInfoRef.current?.(null);
         return;
       }
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setWebcamStatus('fallback');
         setFallbackNotice('Perangkat browser tidak mendukung kamera langsung; menampilkan umpan simulasi.');
+        setStreamInfo(null);
+        onStreamInfoRef.current?.(null);
         return;
       }
 
       try {
         const constraints: MediaStreamConstraints = {
-          video: deviceId
-            ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            : { width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: buildVideoConstraints(qualityPreset, deviceId),
           audio: false,
         };
         const stream = await navigator.mediaDevices.getUserMedia(constraints);
@@ -97,16 +114,35 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
           return;
         }
         activeStream = stream;
+
+        const videoTrack = stream.getVideoTracks()[0];
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
         }
+
+        if (videoTrack) {
+          const detected = extractCameraStreamInfo(videoTrack, qualityPreset);
+          // Refine dimensions once HTMLVideoElement finishes loading metadata if track settings omitted them
+          if (videoRef.current && videoRef.current.videoWidth > 0) {
+            detected.width = videoRef.current.videoWidth;
+            detected.height = videoRef.current.videoHeight;
+          }
+          setStreamInfo(detected);
+          onStreamInfoRef.current?.(detected);
+        } else {
+          setStreamInfo(null);
+          onStreamInfoRef.current?.(null);
+        }
+
         setWebcamStatus('active');
         setFallbackNotice('');
       } catch {
         if (!cancelled) {
           setWebcamStatus('fallback');
           setFallbackNotice('Kamera fisik belum terhubung/diizinkan; beralih ke mode simulasi CCTV.');
+          setStreamInfo(null);
+          onStreamInfoRef.current?.(null);
         }
       }
     }
@@ -119,7 +155,12 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
         activeStream.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [streamSource, deviceId]);
+  }, [streamSource, deviceId, qualityPreset]);
+
+  const canvasDimensions = useMemo(
+    () => resolveFeedCanvasDimensions(qualityPreset, compact, streamInfo),
+    [qualityPreset, compact, streamInfo]
+  );
 
   // Preload fallback/simulation image
   useEffect(() => {
@@ -145,16 +186,17 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
   useEffect(() => {
     let rafId = 0;
     let lastDraw = 0;
+    const minIntervalMs = qualityPreset === 'sd_480' ? 45 : 30;
 
     const renderFrame = (ts: number) => {
-      // Cap around ~24fps to stay responsive and lightweight
-      if (ts - lastDraw >= 40) {
+      if (ts - lastDraw >= minIntervalMs) {
         lastDraw = ts;
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext('2d');
         if (canvas && ctx) {
           const w = canvas.width;
           const h = canvas.height;
+          const scale = w / 640;
 
           ctx.fillStyle = '#090d16';
           ctx.fillRect(0, 0, w, h);
@@ -185,8 +227,14 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
             ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
           } else if (imgRef.current && imgRef.current.complete) {
             // Subtle surveillance pan/zoom breathing for realistic live CCTV feel
-            const pulse = Math.sin(ts / 3200) * 4;
-            ctx.drawImage(imgRef.current, -6 + pulse, -4, w + 12, h + 8);
+            const pulse = Math.sin(ts / 3200) * (4 * scale);
+            ctx.drawImage(
+              imgRef.current,
+              -6 * scale + pulse,
+              -4 * scale,
+              w + 12 * scale,
+              h + 8 * scale
+            );
             // Slight CCTV scanline tint
             ctx.fillStyle = 'rgba(9, 13, 22, 0.14)';
             ctx.fillRect(0, 0, w, h);
@@ -195,14 +243,15 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
             ctx.fillStyle = '#0f172a';
             ctx.fillRect(0, 0, w, h);
             ctx.strokeStyle = 'rgba(148, 163, 184, 0.12)';
-            ctx.lineWidth = 1;
-            for (let gx = 0; gx < w; gx += 40) {
+            ctx.lineWidth = Math.max(1, scale);
+            const step = 40 * scale;
+            for (let gx = 0; gx < w; gx += step) {
               ctx.beginPath();
               ctx.moveTo(gx, 0);
               ctx.lineTo(gx, h);
               ctx.stroke();
             }
-            for (let gy = 0; gy < h; gy += 40) {
+            for (let gy = 0; gy < h; gy += step) {
               ctx.beginPath();
               ctx.moveTo(0, gy);
               ctx.lineTo(w, gy);
@@ -212,29 +261,33 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
 
           // Subtle active recording frame border & moving timecode pulse
           if (isRecording) {
-            const scanY = ((ts / 18) % h);
+            const scanY = (ts / 18) % h;
             ctx.fillStyle = 'rgba(245, 158, 11, 0.10)';
-            ctx.fillRect(0, scanY, w, 2);
+            ctx.fillRect(0, scanY, w, Math.max(2, 2 * scale));
 
+            const borderW = Math.max(3, 3 * scale);
             ctx.strokeStyle = 'rgba(239, 68, 68, 0.85)';
-            ctx.lineWidth = 3;
-            ctx.strokeRect(1.5, 1.5, w - 3, h - 3);
+            ctx.lineWidth = borderW;
+            ctx.strokeRect(borderW / 2, borderW / 2, w - borderW, h - borderW);
           }
 
-          // OSD Watermark Burn-In
+          // OSD Watermark Burn-In scaled cleanly with canvas resolution
           if (osdWatermark) {
+            const topBarH = (compact ? 28 : 34) * scale;
+            const bottomBarH = (compact ? 26 : 32) * scale;
+            const padX = 12 * scale;
+            const fontSize = Math.round((compact ? 11 : 13) * scale);
+
             // Top bar scrim
             ctx.fillStyle = 'rgba(9, 13, 22, 0.72)';
-            ctx.fillRect(0, 0, w, compact ? 28 : 34);
+            ctx.fillRect(0, 0, w, topBarH);
 
-            ctx.font = compact
-              ? '600 11px "JetBrains Mono", monospace'
-              : '600 13px "JetBrains Mono", monospace';
+            ctx.font = `600 ${fontSize}px "JetBrains Mono", monospace`;
             ctx.fillStyle = '#f8fafc';
             ctx.textBaseline = 'middle';
 
             const topLabel = `${channelLabel}  ·  ${stationCode}`;
-            ctx.fillText(topLabel, 12, compact ? 14 : 17);
+            ctx.fillText(topLabel, padX, topBarH / 2);
 
             const now = new Date(Date.now() + (role === 'cctv' ? syncOffsetMs : 0));
             const stamp = `${now.toLocaleDateString('id-ID')} ${now.toLocaleTimeString('id-ID', {
@@ -242,22 +295,23 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
             })}.${String(now.getMilliseconds()).padStart(3, '0')}`;
             const stampWidth = ctx.measureText(stamp).width;
             ctx.fillStyle = '#cbd5e1';
-            ctx.fillText(stamp, w - stampWidth - 12, compact ? 14 : 17);
+            ctx.fillText(stamp, w - stampWidth - padX, topBarH / 2);
 
             // Bottom bar scrim
             ctx.fillStyle = 'rgba(9, 13, 22, 0.76)';
-            ctx.fillRect(0, h - (compact ? 26 : 32), w, compact ? 26 : 32);
+            ctx.fillRect(0, h - bottomBarH, w, bottomBarH);
 
+            const bottomY = h - bottomBarH / 2;
             if (isRecording) {
               ctx.fillStyle = '#ef4444';
               ctx.beginPath();
-              ctx.arc(16, h - (compact ? 13 : 16), 4.5, 0, Math.PI * 2);
+              ctx.arc(16 * scale, bottomY, 4.5 * scale, 0, Math.PI * 2);
               ctx.fill();
               ctx.fillStyle = '#fca5a5';
-              ctx.fillText('REC', 26, h - (compact ? 13 : 16));
+              ctx.fillText('REC', 26 * scale, bottomY);
             } else {
               ctx.fillStyle = '#34d399';
-              ctx.fillText('STANDBY', 12, h - (compact ? 13 : 16));
+              ctx.fillText('STANDBY', padX, bottomY);
             }
 
             const detectedPlatform = orderNumber
@@ -274,7 +328,7 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
               : emptyOrderText;
             ctx.fillStyle = orderNumber ? '#fbbf24' : '#94a3b8';
             const ordWidth = ctx.measureText(orderText).width;
-            ctx.fillText(orderText, w - ordWidth - 12, h - (compact ? 13 : 16));
+            ctx.fillText(orderText, w - ordWidth - padX, bottomY);
           }
         }
       }
@@ -296,6 +350,7 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
     compact,
     orderPrefix,
     emptyOrderText,
+    qualityPreset,
   ]);
 
   return (
@@ -303,8 +358,8 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
       <video ref={videoRef} playsInline muted className="hidden" />
       <canvas
         ref={canvasRef}
-        width={640}
-        height={360}
+        width={canvasDimensions.width}
+        height={canvasDimensions.height}
         className="w-full h-full object-cover block"
       />
       {!compact && fallbackNotice && (
@@ -314,11 +369,15 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
         </div>
       )}
       {!compact && streamSource === 'webcam' && webcamStatus === 'active' && (
-        <div className="absolute top-10 left-3 bg-slate-950/80 border border-emerald-500/40 rounded px-2 py-0.5 flex items-center gap-1.5 text-[11px] text-emerald-300">
-          <Camera className="w-3 h-3" />
-          <span>Kamera Aktif</span>
+        <div className="absolute top-10 left-3 bg-slate-950/80 border border-emerald-500/40 rounded px-2 py-0.5 flex items-center gap-1.5 text-[11px] text-emerald-300 font-mono">
+          <Camera className="w-3 h-3 shrink-0" />
+          <span>
+            Kamera Aktif
+            {streamInfo ? ` · ${streamInfo.width}×${streamInfo.height}` : ''}
+          </span>
         </div>
       )}
     </div>
   );
 };
+

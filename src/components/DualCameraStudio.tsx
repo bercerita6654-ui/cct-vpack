@@ -19,6 +19,7 @@ import {
   Save,
   ScanBarcode,
   ShieldAlert,
+  SlidersHorizontal,
   Square,
 } from 'lucide-react';
 import {
@@ -48,6 +49,14 @@ import {
 } from '../lib/googleDrive';
 import { detectMarketplaceFromCode, getMarketplaceBadgeText } from '../lib/orderDetection';
 import { appendSnapshotToClip, getClipMedia, saveVideoBlobToClip } from '../lib/mediaVault';
+import {
+  ActiveCameraStreamInfo,
+  CAMERA_QUALITY_OPTIONS,
+  CameraQualityPreset,
+  getStoredCameraQuality,
+  resolveRecordingProfile,
+  setStoredCameraQuality,
+} from '../lib/cameraQuality';
 import { CameraCanvasFeed } from './CameraCanvasFeed';
 
 interface DualCameraStudioProps {
@@ -106,18 +115,19 @@ function drawDualCompositorFrame(
 
   // Secondary 16:9 CCTV camera as Picture-in-Picture above the bottom OSD bar
   if (cCanvas) {
-    const pipW = 384;
-    const pipH = 216;
-    const pipX = w - pipW - 20;
-    const pipY = h - pipH - 80;
+    const pipW = Math.round(w * 0.3);
+    const pipH = Math.round((pipW * 9) / 16);
+    const pipX = w - pipW - Math.round(w * 0.0156);
+    const pipY = h - pipH - Math.round(h * 0.111);
+    const framePad = Math.max(3, Math.round(w * 0.0032));
 
     ctx.fillStyle = 'rgba(9, 13, 22, 0.92)';
-    ctx.fillRect(pipX - 4, pipY - 4, pipW + 8, pipH + 8);
+    ctx.fillRect(pipX - framePad, pipY - framePad, pipW + framePad * 2, pipH + framePad * 2);
 
     ctx.drawImage(cCanvas, pipX, pipY, pipW, pipH);
 
     ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = Math.max(2, Math.round(w * 0.0016));
     ctx.strokeRect(pipX - 1, pipY - 1, pipW + 2, pipH + 2);
   }
 }
@@ -164,6 +174,10 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
   const [pendingUploadOrder, setPendingUploadOrder] = useState<PackingOrder | null>(null);
   const [pendingReview, setPendingReview] = useState<PendingReview | null>(null);
   const [optimisticOrder, setOptimisticOrder] = useState<PackingOrder | null>(null);
+  const [qualityPreset, setQualityPreset] = useState<CameraQualityPreset>(() =>
+    getStoredCameraQuality()
+  );
+  const [packingStreamInfo, setPackingStreamInfo] = useState<ActiveCameraStreamInfo | null>(null);
 
   // Canvas & MediaRecorder refs
   const scanInputRef = useRef<HTMLInputElement | null>(null);
@@ -175,6 +189,11 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
   const startTimeRef = useRef<number>(0);
   const elapsedRef = useRef<number>(0);
   const pendingReviewUrlRef = useRef<string | null>(null);
+
+  const recordingProfile = useMemo(
+    () => resolveRecordingProfile(qualityPreset, packingStreamInfo),
+    [qualityPreset, packingStreamInfo]
+  );
 
   // Default or preferred station sync
   useEffect(() => {
@@ -406,16 +425,30 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
 
       const comp = compositorCanvasRef.current;
       if (comp && typeof MediaRecorder !== 'undefined') {
-        const stream = comp.captureStream(20);
+        comp.width = recordingProfile.width;
+        comp.height = recordingProfile.height;
+        const stream = comp.captureStream(recordingProfile.fps);
         const mimeTypes = [
           'video/webm;codecs=vp9',
           'video/webm;codecs=vp8',
           'video/webm',
         ];
         const chosenMime = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-        const recorder = chosenMime
-          ? new MediaRecorder(stream, { mimeType: chosenMime })
-          : new MediaRecorder(stream);
+        let recorder: MediaRecorder;
+        try {
+          recorder = chosenMime
+            ? new MediaRecorder(stream, {
+                mimeType: chosenMime,
+                videoBitsPerSecond: recordingProfile.videoBitsPerSecond,
+              })
+            : new MediaRecorder(stream, {
+                videoBitsPerSecond: recordingProfile.videoBitsPerSecond,
+              });
+        } catch {
+          recorder = chosenMime
+            ? new MediaRecorder(stream, { mimeType: chosenMime })
+            : new MediaRecorder(stream);
+        }
 
         recorder.ondataavailable = (ev) => {
           if (ev.data && ev.data.size > 0) {
@@ -1091,8 +1124,13 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Hidden Dual-Camera Compositor Canvas (16:9 HD 1280x720) for Real WebM Video Capture */}
-      <canvas ref={compositorCanvasRef} width={1280} height={720} className="hidden" />
+      {/* Hidden Dual-Camera Compositor Canvas (Adaptive 16:9 WebM Capture) */}
+      <canvas
+        ref={compositorCanvasRef}
+        width={recordingProfile.width}
+        height={recordingProfile.height}
+        className="hidden"
+      />
 
       {/* Top Scan & Station Selection Toolbar */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
@@ -1214,19 +1252,53 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
         </div>
 
         <div className="pt-2 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={autoUploadDrive}
-              onChange={(e) => {
-                setAutoUploadDrive(e.target.checked);
-                e.currentTarget.blur();
-              }}
-              disabled={isRecording}
-              className="rounded border-slate-700 bg-slate-950 accent-amber-500"
-            />
-            <span>Simpan hasil video otomatis ke Google Drive</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoUploadDrive}
+                onChange={(e) => {
+                  setAutoUploadDrive(e.target.checked);
+                  e.currentTarget.blur();
+                }}
+                disabled={isRecording}
+                className="rounded border-slate-700 bg-slate-950 accent-amber-500"
+              />
+              <span>Simpan hasil video otomatis ke Google Drive</span>
+            </label>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="packing-quality-select"
+                className="inline-flex items-center gap-1.5 text-slate-400"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" />
+                <span>Kualitas Kamera:</span>
+              </label>
+              <select
+                id="packing-quality-select"
+                disabled={isRecording}
+                value={qualityPreset}
+                onChange={(e) => {
+                  const next = e.target.value as CameraQualityPreset;
+                  setQualityPreset(next);
+                  setStoredCameraQuality(next);
+                  e.currentTarget.blur();
+                }}
+                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-60"
+              >
+                {CAMERA_QUALITY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] font-mono text-emerald-400 hidden sm:inline">
+                {recordingProfile.detailLabel}
+              </span>
+            </div>
+          </div>
+
           <a
             href={DEFAULT_DRIVE_FOLDER_URL}
             target="_blank"
@@ -1539,6 +1611,8 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
                     isRecording={isRecording}
                     osdWatermark={activeStation.osdWatermark}
                     variantIndex={0}
+                    qualityPreset={qualityPreset}
+                    onStreamInfo={setPackingStreamInfo}
                     onCanvasReady={(c) => {
                       packingCanvasRef.current = c;
                     }}
@@ -1592,6 +1666,7 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
                     osdWatermark={activeStation.osdWatermark}
                     syncOffsetMs={activeStation.syncOffsetMs}
                     variantIndex={1}
+                    qualityPreset={qualityPreset}
                     onCanvasReady={(c) => {
                       cctvCanvasRef.current = c;
                     }}

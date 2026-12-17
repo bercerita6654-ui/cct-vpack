@@ -11,6 +11,7 @@ import {
   Save,
   ScanBarcode,
   Search,
+  SlidersHorizontal,
   Square,
   Trash2,
   Video,
@@ -33,6 +34,14 @@ import {
   detectMarketplaceFromCode,
   getMarketplaceBadgeText,
 } from '../lib/orderDetection';
+import {
+  ActiveCameraStreamInfo,
+  CAMERA_QUALITY_OPTIONS,
+  CameraQualityPreset,
+  getStoredCameraQuality,
+  resolveRecordingProfile,
+  setStoredCameraQuality,
+} from '../lib/cameraQuality';
 import { CameraCanvasFeed } from './CameraCanvasFeed';
 
 interface UnboxingRecorderViewProps {
@@ -94,16 +103,17 @@ function drawUnboxingCompositorFrame(
 
   // Optional secondary 16:9 PiP camera above the bottom OSD bar
   if (pipCanvas) {
-    const pipW = 384;
-    const pipH = 216;
-    const pipX = w - pipW - 20;
-    const pipY = h - pipH - 80;
+    const pipW = Math.round(w * 0.3);
+    const pipH = Math.round((pipW * 9) / 16);
+    const pipX = w - pipW - Math.round(w * 0.0156);
+    const pipY = h - pipH - Math.round(h * 0.111);
+    const framePad = Math.max(3, Math.round(w * 0.0032));
 
     ctx.fillStyle = 'rgba(9, 13, 22, 0.92)';
-    ctx.fillRect(pipX - 4, pipY - 4, pipW + 8, pipH + 8);
+    ctx.fillRect(pipX - framePad, pipY - framePad, pipW + framePad * 2, pipH + framePad * 2);
     ctx.drawImage(pipCanvas, pipX, pipY, pipW, pipH);
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
-    ctx.lineWidth = 2;
+    ctx.lineWidth = Math.max(2, Math.round(w * 0.0016));
     ctx.strokeRect(pipX - 1, pipY - 1, pipW + 2, pipH + 2);
   }
 }
@@ -118,6 +128,10 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
   const [selectedCamKey, setSelectedCamKey] = useState<string>('default_webcam');
   const [selectedPipCamKey, setSelectedPipCamKey] = useState<string>('none');
   const [osdWatermark, setOsdWatermark] = useState(true);
+  const [qualityPreset, setQualityPreset] = useState<CameraQualityPreset>(() =>
+    getStoredCameraQuality()
+  );
+  const [mainStreamInfo, setMainStreamInfo] = useState<ActiveCameraStreamInfo | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -148,6 +162,11 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
   const elapsedRef = useRef<number>(0);
   const pendingReviewUrlRef = useRef<string | null>(null);
   const scanInputRef = useRef<HTMLInputElement | null>(null);
+
+  const recordingProfile = useMemo(
+    () => resolveRecordingProfile(qualityPreset, mainStreamInfo),
+    [qualityPreset, mainStreamInfo]
+  );
 
   const activeCameras = useMemo(() => cameras.filter((c) => c.isActive), [cameras]);
 
@@ -343,12 +362,26 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
 
     const comp = compositorCanvasRef.current;
     if (comp && typeof MediaRecorder !== 'undefined') {
-      const stream = comp.captureStream(20);
+      comp.width = recordingProfile.width;
+      comp.height = recordingProfile.height;
+      const stream = comp.captureStream(recordingProfile.fps);
       const mimeTypes = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
       const chosenMime = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || '';
-      const recorder = chosenMime
-        ? new MediaRecorder(stream, { mimeType: chosenMime })
-        : new MediaRecorder(stream);
+      let recorder: MediaRecorder;
+      try {
+        recorder = chosenMime
+          ? new MediaRecorder(stream, {
+              mimeType: chosenMime,
+              videoBitsPerSecond: recordingProfile.videoBitsPerSecond,
+            })
+          : new MediaRecorder(stream, {
+              videoBitsPerSecond: recordingProfile.videoBitsPerSecond,
+            });
+      } catch {
+        recorder = chosenMime
+          ? new MediaRecorder(stream, { mimeType: chosenMime })
+          : new MediaRecorder(stream);
+      }
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
@@ -613,8 +646,13 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Hidden 16:9 Compositor Canvas (1280x720) */}
-      <canvas ref={compositorCanvasRef} width={1280} height={720} className="hidden" />
+      {/* Hidden 16:9 Compositor Canvas (Adaptive WebM Resolution) */}
+      <canvas
+        ref={compositorCanvasRef}
+        width={recordingProfile.width}
+        height={recordingProfile.height}
+        className="hidden"
+      />
 
       {/* Top Controls & Local-Only Storage Notice */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
@@ -758,10 +796,39 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                 disabled={isRecording}
                 className="rounded border-slate-700 bg-slate-950 accent-sky-500"
               />
-              <span>Tampilkan watermark tanggal & no. resi pada video</span>
+              <span>Tampilkan watermark tanggal &amp; no. resi pada video</span>
             </label>
+
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="unboxing-quality-select"
+                className="inline-flex items-center gap-1.5 text-slate-400"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                <span>Kualitas Kamera:</span>
+              </label>
+              <select
+                id="unboxing-quality-select"
+                disabled={isRecording}
+                value={qualityPreset}
+                onChange={(e) => {
+                  const next = e.target.value as CameraQualityPreset;
+                  setQualityPreset(next);
+                  setStoredCameraQuality(next);
+                  e.currentTarget.blur();
+                }}
+                className="px-2.5 py-1 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-60"
+              >
+                {CAMERA_QUALITY_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <span className="text-slate-400">
-              Shortcut: tekan <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded font-mono text-[11px] text-sky-300">Spasi</kbd> untuk mulai / stop & review
+              Shortcut: tekan <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded font-mono text-[11px] text-sky-300">Spasi</kbd> untuk mulai / stop &amp; review
             </span>
           </div>
 
@@ -791,7 +858,9 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
               <span>{resolvedMainCamera.label}</span>
               <span className="text-slate-500 font-mono">({resolvedMainCamera.code})</span>
             </div>
-            <span className="text-[11px] font-mono text-slate-400">16:9 HD · WebM Lokal</span>
+            <span className="text-[11px] font-mono text-emerald-400">
+              {recordingProfile.shortLabel} · 16:9 WebM Lokal
+            </span>
           </div>
 
           <CameraCanvasFeed
@@ -806,6 +875,8 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
             osdWatermark={osdWatermark}
             orderPrefix="UNBOXING"
             emptyOrderText="SIAP REKAM UNBOXING"
+            qualityPreset={qualityPreset}
+            onStreamInfo={setMainStreamInfo}
             onCanvasReady={(c) => {
               mainCanvasRef.current = c;
             }}
@@ -828,6 +899,7 @@ export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
                 osdWatermark={osdWatermark}
                 orderPrefix="UNBOXING"
                 emptyOrderText="KAMERA KEDUA"
+                qualityPreset={qualityPreset}
                 compact
                 onCanvasReady={(c) => {
                   pipCanvasRef.current = c;
