@@ -1,0 +1,443 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated operator or supervisor profile",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "photoUrl", "createdAt", "updatedAt"]
+    },
+    "PackingStation": {
+      "title": "PackingStation",
+      "description": "Packing workstation paired with an overhead/surveillance CCTV channel",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "cctvChannelCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "cctvName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "streamSource": {
+          "type": "string",
+          "enum": ["webcam", "ip_stream", "simulation"]
+        },
+        "streamUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "packingCamDeviceId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "cctvCamDeviceId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "syncOffsetMs": {
+          "type": "integer"
+        },
+        "preBufferSec": {
+          "type": "integer"
+        },
+        "autoSyncOnScan": {
+          "type": "boolean"
+        },
+        "osdWatermark": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "recording", "standby"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "code",
+        "name",
+        "cctvChannelCode",
+        "cctvName",
+        "streamSource",
+        "streamUrl",
+        "packingCamDeviceId",
+        "cctvCamDeviceId",
+        "syncOffsetMs",
+        "preBufferSec",
+        "autoSyncOnScan",
+        "osdWatermark",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PackingOrder": {
+      "title": "PackingOrder",
+      "description": "Packing session and CCTV sync record indexed by order number (No. Pemesanan)",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9\\-_./]+$"
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "courier": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "trackingNumber": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "itemSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "itemCount": {
+          "type": "integer"
+        },
+        "stationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "cctvChannelCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "operatorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "recording", "completed", "flagged"]
+        },
+        "syncStatus": {
+          "type": "string",
+          "enum": ["pending", "synced", "partial", "verified"]
+        },
+        "syncOffsetMs": {
+          "type": "integer"
+        },
+        "durationSec": {
+          "type": "integer"
+        },
+        "snapshotCount": {
+          "type": "integer"
+        },
+        "hasLocalVideo": {
+          "type": "boolean"
+        },
+        "localClipKey": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveWebViewLink": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "startedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "completedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "orderNumber",
+        "customerName",
+        "courier",
+        "trackingNumber",
+        "itemSummary",
+        "itemCount",
+        "stationId",
+        "stationCode",
+        "cctvChannelCode",
+        "operatorName",
+        "status",
+        "syncStatus",
+        "syncOffsetMs",
+        "durationSec",
+        "snapshotCount",
+        "hasLocalVideo",
+        "localClipKey",
+        "notes",
+        "startedAtIso",
+        "completedAtIso",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TimelineEvent": {
+      "title": "TimelineEvent",
+      "description": "Synchronized packing and CCTV checkpoint timestamp under a packing order",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderNumber": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9\\-_./]+$"
+        },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "session_start",
+            "scan_resi",
+            "item_check",
+            "bubble_wrap",
+            "seal_tape",
+            "snapshot",
+            "cctv_sync",
+            "session_end",
+            "audit_flag",
+            "audit_pass"
+          ]
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "elapsedSec": {
+          "type": "integer"
+        },
+        "cctvChannelCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["packing_cam", "cctv_sync", "both"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "orderId",
+        "orderNumber",
+        "eventType",
+        "label",
+        "elapsedSec",
+        "cctvChannelCode",
+        "source",
+        "createdAt"
+      ]
+    },
+    "PackingCamera": {
+      "title": "PackingCamera",
+      "description": "Registered packing or CCTV camera device selectable for workstations and live recording",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "code": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "enum": ["packing", "cctv", "both"]
+        },
+        "streamSource": {
+          "type": "string",
+          "enum": ["webcam", "ip_stream", "simulation"]
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "deviceLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "streamUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "isActive": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "code",
+        "name",
+        "role",
+        "streamSource",
+        "deviceId",
+        "deviceLabel",
+        "streamUrl",
+        "location",
+        "isActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profiles isolated by userId"
+    },
+    "/stations/{stationId}": {
+      "schema": { "$ref": "#/entities/PackingStation" },
+      "description": "Packing stations and CCTV channel sync configurations"
+    },
+    "/packingOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/PackingOrder" },
+      "description": "Packing order sessions linked to CCTV sync metadata"
+    },
+    "/packingOrders/{orderId}/timelineEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/TimelineEvent" },
+      "description": "Synchronized packing and CCTV timeline markers per order"
+    },
+    "/packingCameras/{cameraId}": {
+      "schema": { "$ref": "#/entities/PackingCamera" },
+      "description": "Registered physical, IP stream, or simulation cameras selectable for packing recording"
+    }
+  }
+}

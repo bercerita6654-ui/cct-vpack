@@ -1,0 +1,6 @@
+{
+  "name": "PackGuard CCTV",
+  "description": "Aplikasi kamera packing pengawas tersinkronisasi CCTV yang diatur berdasarkan nomor pemesanan.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

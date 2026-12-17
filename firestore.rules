@@ -1,0 +1,326 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Primitive helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Validation Blueprint: UserProfile
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoUrl', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.photoUrl is string && data.photoUrl.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: PackingStation
+    function isValidStation(data) {
+      return data.keys().hasAll([
+          'ownerId', 'code', 'name', 'cctvChannelCode', 'cctvName',
+          'streamSource', 'streamUrl', 'packingCamDeviceId', 'cctvCamDeviceId',
+          'syncOffsetMs', 'preBufferSec', 'autoSyncOnScan', 'osdWatermark',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'code', 'name', 'cctvChannelCode', 'cctvName',
+          'streamSource', 'streamUrl', 'packingCamDeviceId', 'cctvCamDeviceId',
+          'syncOffsetMs', 'preBufferSec', 'autoSyncOnScan', 'osdWatermark',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 24 && data.code.matches('^[A-Z0-9\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.cctvChannelCode is string && data.cctvChannelCode.size() >= 2 && data.cctvChannelCode.size() <= 32 && data.cctvChannelCode.matches('^[A-Z0-9\\-]+$')
+        && data.cctvName is string && data.cctvName.size() >= 2 && data.cctvName.size() <= 80
+        && data.streamSource in ['webcam', 'ip_stream', 'simulation']
+        && data.streamUrl is string && data.streamUrl.size() <= 300
+        && data.packingCamDeviceId is string && data.packingCamDeviceId.size() <= 200
+        && data.cctvCamDeviceId is string && data.cctvCamDeviceId.size() <= 200
+        && data.syncOffsetMs is int && data.syncOffsetMs >= -5000 && data.syncOffsetMs <= 5000
+        && data.preBufferSec is int && data.preBufferSec >= 0 && data.preBufferSec <= 30
+        && data.autoSyncOnScan is bool
+        && data.osdWatermark is bool
+        && data.status in ['online', 'recording', 'standby']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: PackingOrder
+    function isValidPackingOrder(data) {
+      return data.keys().hasAll([
+          'ownerId', 'orderNumber', 'customerName', 'courier', 'trackingNumber',
+          'itemSummary', 'itemCount', 'stationId', 'stationCode', 'cctvChannelCode',
+          'operatorName', 'status', 'syncStatus', 'syncOffsetMs', 'durationSec',
+          'snapshotCount', 'hasLocalVideo', 'localClipKey', 'notes',
+          'startedAtIso', 'completedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'orderNumber', 'customerName', 'courier', 'trackingNumber',
+          'itemSummary', 'itemCount', 'stationId', 'stationCode', 'cctvChannelCode',
+          'operatorName', 'status', 'syncStatus', 'syncOffsetMs', 'durationSec',
+          'snapshotCount', 'hasLocalVideo', 'localClipKey', 'driveFileId', 'driveWebViewLink',
+          'notes', 'startedAtIso', 'completedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.orderNumber is string && data.orderNumber.size() >= 3 && data.orderNumber.size() <= 64 && data.orderNumber.matches('^[a-zA-Z0-9\\-_./]+$')
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 100
+        && data.courier is string && data.courier.size() >= 1 && data.courier.size() <= 40
+        && data.trackingNumber is string && data.trackingNumber.size() <= 64
+        && data.itemSummary is string && data.itemSummary.size() >= 1 && data.itemSummary.size() <= 300
+        && data.itemCount is int && data.itemCount >= 1 && data.itemCount <= 9999
+        && isValidId(data.stationId)
+        && data.stationCode is string && data.stationCode.size() >= 2 && data.stationCode.size() <= 24 && data.stationCode.matches('^[A-Z0-9\\-]+$')
+        && data.cctvChannelCode is string && data.cctvChannelCode.size() >= 2 && data.cctvChannelCode.size() <= 32 && data.cctvChannelCode.matches('^[A-Z0-9\\-]+$')
+        && data.operatorName is string && data.operatorName.size() >= 1 && data.operatorName.size() <= 80
+        && data.status in ['waiting', 'recording', 'completed', 'flagged']
+        && data.syncStatus in ['pending', 'synced', 'partial', 'verified']
+        && data.syncOffsetMs is int && data.syncOffsetMs >= -5000 && data.syncOffsetMs <= 5000
+        && data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 86400
+        && data.snapshotCount is int && data.snapshotCount >= 0 && data.snapshotCount <= 100
+        && data.hasLocalVideo is bool
+        && data.localClipKey is string && data.localClipKey.size() <= 128
+        && (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 128))
+        && (!('driveWebViewLink' in data) || (data.driveWebViewLink is string && data.driveWebViewLink.size() <= 300))
+        && data.notes is string && data.notes.size() <= 500
+        && data.startedAtIso is string && data.startedAtIso.size() <= 40
+        && data.completedAtIso is string && data.completedAtIso.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: TimelineEvent
+    function isValidTimelineEvent(data, orderId) {
+      return data.keys().hasAll([
+          'ownerId', 'orderId', 'orderNumber', 'eventType',
+          'label', 'elapsedSec', 'cctvChannelCode', 'source', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'orderId', 'orderNumber', 'eventType',
+          'label', 'elapsedSec', 'cctvChannelCode', 'source', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.orderId)
+        && data.orderId == orderId
+        && data.orderNumber is string && data.orderNumber.size() >= 3 && data.orderNumber.size() <= 64 && data.orderNumber.matches('^[a-zA-Z0-9\\-_./]+$')
+        && data.eventType in [
+          'session_start', 'scan_resi', 'item_check', 'bubble_wrap',
+          'seal_tape', 'snapshot', 'cctv_sync', 'session_end',
+          'audit_flag', 'audit_pass'
+        ]
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 100
+        && data.elapsedSec is int && data.elapsedSec >= 0 && data.elapsedSec <= 86400
+        && data.cctvChannelCode is string && data.cctvChannelCode.size() >= 2 && data.cctvChannelCode.size() <= 32 && data.cctvChannelCode.matches('^[A-Z0-9\\-]+$')
+        && data.source in ['packing_cam', 'cctv_sync', 'both']
+        && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: PackingCamera
+    function isValidPackingCamera(data) {
+      return data.keys().hasAll([
+          'ownerId', 'code', 'name', 'role', 'streamSource',
+          'deviceId', 'deviceLabel', 'streamUrl', 'location',
+          'isActive', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'code', 'name', 'role', 'streamSource',
+          'deviceId', 'deviceLabel', 'streamUrl', 'location',
+          'isActive', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.code is string && data.code.size() >= 2 && data.code.size() <= 24 && data.code.matches('^[A-Z0-9\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && data.role in ['packing', 'cctv', 'both']
+        && data.streamSource in ['webcam', 'ip_stream', 'simulation']
+        && data.deviceId is string && data.deviceId.size() <= 200
+        && data.deviceLabel is string && data.deviceLabel.size() <= 160
+        && data.streamUrl is string && data.streamUrl.size() <= 300
+        && data.location is string && data.location.size() <= 100
+        && data.isActive is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Users collection (PII isolated to owner only; list blocked)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // Packing Stations & CCTV channel sync config
+    match /stations/{stationId} {
+      allow get: if isValidId(stationId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(stationId)
+        && isVerified()
+        && isValidStation(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(stationId)
+        && isVerified()
+        && isOwner(existing().ownerId)
+        && isValidStation(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update station CCTV sync configuration
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'cctvChannelCode', 'cctvName', 'streamSource', 'streamUrl',
+            'packingCamDeviceId', 'cctvCamDeviceId', 'syncOffsetMs',
+            'preBufferSec', 'autoSyncOnScan', 'osdWatermark', 'status', 'updatedAt'
+          ]) ||
+          // Action: Toggle live station status
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+        );
+      allow delete: if isValidId(stationId) && isVerified() && isOwner(existing().ownerId);
+    }
+
+    // Packing Orders indexed by Order Number (No. Pemesanan)
+    match /packingOrders/{orderId} {
+      allow get: if isValidId(orderId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(orderId)
+        && isVerified()
+        && isValidPackingOrder(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/stations/$(incoming().stationId))
+        && get(/databases/$(database)/documents/stations/$(incoming().stationId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(orderId)
+        && isVerified()
+        && isOwner(existing().ownerId)
+        && isValidPackingOrder(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().orderNumber == existing().orderNumber
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Update order metadata while waiting
+          (existing().status == 'waiting' && incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerName', 'courier', 'trackingNumber', 'itemSummary', 'itemCount', 'notes', 'updatedAt'
+          ])) ||
+          // Action 2: Active recording & CCTV sync session progression
+          (existing().status in ['waiting', 'recording']
+            && exists(/databases/$(database)/documents/stations/$(incoming().stationId))
+            && get(/databases/$(database)/documents/stations/$(incoming().stationId)).data.ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'syncStatus', 'syncOffsetMs', 'stationId', 'stationCode',
+              'cctvChannelCode', 'operatorName', 'durationSec', 'snapshotCount',
+              'hasLocalVideo', 'localClipKey', 'driveFileId', 'driveWebViewLink',
+              'notes', 'startedAtIso', 'completedAtIso', 'updatedAt'
+            ])) ||
+          // Action 3: Supervisor audit verification or Drive upload sync after recording ends (locks recording fields)
+          (existing().status in ['completed', 'flagged']
+            && incoming().status in ['completed', 'flagged']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'syncStatus', 'driveFileId', 'driveWebViewLink', 'notes', 'updatedAt'
+            ]))
+        );
+      allow delete: if isValidId(orderId) && isVerified() && isOwner(existing().ownerId);
+
+      // Subcollection: Synchronized CCTV & Packing Timeline Events
+      match /timelineEvents/{eventId} {
+        allow get: if isValidId(orderId)
+          && isValidId(eventId)
+          && isSignedIn()
+          && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
+        allow list: if isValidId(orderId)
+          && isSignedIn()
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
+        allow create: if isValidId(orderId)
+          && isValidId(eventId)
+          && isVerified()
+          && isValidTimelineEvent(incoming(), orderId)
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/packingOrders/$(orderId))
+          && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isValidId(orderId)
+          && isValidId(eventId)
+          && isVerified()
+          && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // Registered Packing & CCTV Cameras selectable across stations
+    match /packingCameras/{cameraId} {
+      allow get: if isValidId(cameraId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(cameraId)
+        && isVerified()
+        && isValidPackingCamera(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(cameraId)
+        && isVerified()
+        && isOwner(existing().ownerId)
+        && isValidPackingCamera(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().code == existing().code
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update registered camera configuration
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'role', 'streamSource', 'deviceId', 'deviceLabel',
+            'streamUrl', 'location', 'isActive', 'updatedAt'
+          ]) ||
+          // Action: Toggle active status
+          incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+        );
+      allow delete: if isValidId(cameraId) && isVerified() && isOwner(existing().ownerId);
+    }
+  }
+}
