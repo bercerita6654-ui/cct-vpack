@@ -16,7 +16,8 @@ import {
   Unsubscribe,
 } from 'firebase/firestore';
 import { User } from 'firebase/auth';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { deleteClipMedia } from './mediaVault';
 import {
   CameraRole,
   EventSource,
@@ -149,11 +150,23 @@ export function subscribePackingOrders(
   );
 }
 
-export async function fetchOrderTimeline(orderId: string): Promise<TimelineEvent[]> {
+export async function fetchOrderTimeline(
+  orderId: string,
+  uid?: string
+): Promise<TimelineEvent[]> {
   const path = `packingOrders/${orderId}/timelineEvents`;
+  const ownerUid = uid || auth.currentUser?.uid;
+  if (!ownerUid) {
+    handleFirestoreError(
+      new Error('Pengguna belum terautentikasi.'),
+      OperationType.LIST,
+      path
+    );
+  }
   try {
     const q = query(
       collection(db, 'packingOrders', orderId, 'timelineEvents'),
+      where('ownerId', '==', ownerUid),
       orderBy('elapsedSec', 'asc'),
       limit(100)
     );
@@ -597,18 +610,43 @@ export async function addTimelineEvent(
   }
 }
 
-export async function deletePackingOrder(orderId: string): Promise<void> {
+export async function deletePackingOrder(
+  orderId: string,
+  uid?: string,
+  localClipKey?: string
+): Promise<void> {
   const path = `packingOrders/${orderId}`;
-  try {
-    const eventsSnap = await getDocs(
-      query(collection(db, 'packingOrders', orderId, 'timelineEvents'), limit(100))
+  const ownerUid = uid || auth.currentUser?.uid;
+  if (!ownerUid) {
+    handleFirestoreError(
+      new Error('Pengguna belum terautentikasi.'),
+      OperationType.DELETE,
+      path
     );
-    const batch = writeBatch(db);
-    eventsSnap.docs.forEach((evtDoc) => {
-      batch.delete(evtDoc.ref);
-    });
-    batch.delete(doc(db, 'packingOrders', orderId));
-    await batch.commit();
+  }
+  try {
+    while (true) {
+      const eventsSnap = await getDocs(
+        query(
+          collection(db, 'packingOrders', orderId, 'timelineEvents'),
+          where('ownerId', '==', ownerUid),
+          limit(100)
+        )
+      );
+      if (eventsSnap.empty) break;
+      const eventsBatch = writeBatch(db);
+      eventsSnap.docs.forEach((evtDoc) => {
+        eventsBatch.delete(evtDoc.ref);
+      });
+      await eventsBatch.commit();
+      if (eventsSnap.size < 100) break;
+    }
+
+    await deleteDoc(doc(db, 'packingOrders', orderId));
+
+    if (localClipKey) {
+      await deleteClipMedia(localClipKey).catch(() => {});
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

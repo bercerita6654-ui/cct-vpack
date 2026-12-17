@@ -129,10 +129,16 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
   const [videoUrl, setVideoUrl] = useState<string>('');
   const [auditNotes, setAuditNotes] = useState('');
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [deleteFeedback, setDeleteFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   const videoPlayerRef = useRef<HTMLVideoElement | null>(null);
+  const lastInitialOrderIdRef = useRef<string | null>(null);
 
   const todayKey = useMemo(() => toLocalDateKey(new Date()), []);
   const monthStartKey = useMemo(() => {
@@ -189,9 +195,12 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
 
   // Keep selected order valid & auto-select initial or first matching result
   useEffect(() => {
-    if (initialOrderId && packedOrders.some((o) => o.id === initialOrderId)) {
-      setSelectedOrderId(initialOrderId);
-      return;
+    if (initialOrderId && initialOrderId !== lastInitialOrderIdRef.current) {
+      if (packedOrders.some((o) => o.id === initialOrderId)) {
+        lastInitialOrderIdRef.current = initialOrderId;
+        setSelectedOrderId(initialOrderId);
+        return;
+      }
     }
     if (selectedOrderId && filteredResults.some((o) => o.id === selectedOrderId)) {
       return;
@@ -363,14 +372,30 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
     }
   };
 
-  const handleDeleteResult = async (orderId: string) => {
+  const handleDeleteResult = async (order: PackingOrder) => {
     setBusy(true);
+    setDeletingId(order.id);
+    setDeleteFeedback(null);
     try {
-      await deletePackingOrder(orderId);
-      if (selectedOrderId === orderId) {
-        setSelectedOrderId(null);
+      await deletePackingOrder(order.id, uid, order.localClipKey);
+      if (selectedOrderId === order.id) {
+        const nextOrder = filteredResults.find((o) => o.id !== order.id) || null;
+        setSelectedOrderId(nextOrder ? nextOrder.id : null);
       }
+      setDeleteFeedback({
+        type: 'success',
+        message: `Hasil packing ${order.orderNumber} berhasil dihapus.`,
+      });
+    } catch (err) {
+      setDeleteFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? `Gagal menghapus hasil packing: ${err.message}`
+            : 'Gagal menghapus hasil packing. Silakan coba lagi.',
+      });
     } finally {
+      setDeletingId(null);
       setBusy(false);
     }
   };
@@ -614,6 +639,25 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
         </div>
       </div>
 
+      {deleteFeedback && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+            deleteFeedback.type === 'success'
+              ? 'bg-emerald-950/60 border-emerald-800 text-emerald-200'
+              : 'bg-rose-950/60 border-rose-800 text-rose-200'
+          }`}
+        >
+          <span>{deleteFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setDeleteFeedback(null)}
+            className="text-[11px] underline opacity-80 hover:opacity-100 cursor-pointer"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
+
       {/* Main Split: Packing Results Table & Video Inspector */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="xl:col-span-7 bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
@@ -667,7 +711,8 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
                     <th className="py-2.5 px-3">Stasiun / CCTV</th>
                     <th className="py-2.5 px-3 text-right">Durasi</th>
                     <th className="py-2.5 px-3">Drive</th>
-                    <th className="py-2.5 px-4 text-right">Status</th>
+                    <th className="py-2.5 px-3 text-right">Status</th>
+                    <th className="py-2.5 px-4 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 text-xs">
@@ -741,7 +786,7 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
                             <span className="text-slate-500">Lokal</span>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
                           <span
                             className={`font-medium ${
                               ord.status === 'completed'
@@ -751,6 +796,21 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
                           >
                             {ord.status === 'completed' ? 'Terverifikasi' : 'Kendala'}
                           </span>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteResult(ord);
+                            }}
+                            title={`Hapus hasil ${ord.orderNumber}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-400 hover:text-rose-200 hover:bg-rose-950/60 border border-rose-900/50 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>{deletingId === ord.id ? '...' : 'Hapus'}</span>
+                          </button>
                         </td>
                       </tr>
                     );
@@ -789,11 +849,12 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => handleDeleteResult(selectedOrder.id)}
+                  onClick={() => void handleDeleteResult(selectedOrder)}
                   title="Hapus hasil packing"
-                  className="p-2 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-rose-300 bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/70 rounded-lg transition-colors cursor-pointer shrink-0 disabled:opacity-50"
                 >
-                  <Trash2 className="w-4 h-4" />
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{deletingId === selectedOrder.id ? 'Menghapus...' : 'Hapus Hasil'}</span>
                 </button>
               </div>
 

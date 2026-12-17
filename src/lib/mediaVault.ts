@@ -98,3 +98,21 @@ export async function saveVideoBlobToClip(
       };
   await saveClipMedia(updated);
 }
+
+export async function deleteClipMedia(clipKey: string): Promise<void> {
+  if (!clipKey) return;
+  const db = await openVault();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    store.delete(clipKey);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}

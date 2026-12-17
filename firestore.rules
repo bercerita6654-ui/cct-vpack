@@ -277,8 +277,7 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
         allow list: if isValidId(orderId)
           && isSignedIn()
-          && existing().ownerId == request.auth.uid
-          && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
+          && existing().ownerId == request.auth.uid;
         allow create: if isValidId(orderId)
           && isValidId(eventId)
           && isVerified()
@@ -290,7 +289,7 @@ service cloud.firestore {
         allow delete: if isValidId(orderId)
           && isValidId(eventId)
           && isVerified()
-          && get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid;
+          && (isOwner(existing().ownerId) || get(/databases/$(database)/documents/packingOrders/$(orderId)).data.ownerId == request.auth.uid);
       }
     }
 

@@ -8,6 +8,7 @@ import {
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { verifyDriveAccess } from './googleDrive';
 
 const app = initializeApp(firebaseConfig);
 const typedConfig = firebaseConfig as typeof firebaseConfig & { firestoreDatabaseId?: string };
@@ -22,35 +23,68 @@ export const WORKSPACE_SCOPES = ['https://www.googleapis.com/auth/drive'];
 
 export const googleProvider = new GoogleAuthProvider();
 WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+googleProvider.setCustomParameters({
+  prompt: 'select_account',
+  include_granted_scopes: 'true',
+});
 
 // In-memory cache only (never localStorage/sessionStorage)
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
 
 export const initAuth = (
-  onAuthUser: (user: User | null, token: string | null) => void
+  onAuthSuccess: (user: User, token: string) => void,
+  onAuthFailure: () => void
 ) => {
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
-      onAuthUser(user, cachedAccessToken);
+      if (cachedAccessToken) {
+        onAuthSuccess(user, cachedAccessToken);
+      } else if (!isSigningIn) {
+        cachedAccessToken = null;
+        onAuthFailure();
+      }
     } else {
       cachedAccessToken = null;
-      onAuthUser(null, null);
+      onAuthFailure();
     }
   });
 };
 
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string }> => {
+export const googleSignIn = async (
+  forceConsent = false
+): Promise<{ user: User; accessToken: string; driveEmail?: string }> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const provider = new GoogleAuthProvider();
+    WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
+    provider.setCustomParameters({
+      prompt: forceConsent ? 'consent select_account' : 'select_account',
+      include_granted_scopes: 'true',
+    });
+
+    const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('Gagal mendapatkan token akses Google Drive dari login.');
+      throw new Error(
+        'Gagal menghubungkan Google Drive saat login. Silakan masuk ulang dan setujui akses Google Drive.'
+      );
     }
+
+    const check = await verifyDriveAccess(credential.accessToken);
+    if (!check.ok && check.reason === 'insufficient_scope') {
+      cachedAccessToken = null;
+      throw new Error(
+        'Izin akses Google Drive belum dicentang. Silakan klik Sign in with Google lagi dan centang izin Google Drive.'
+      );
+    }
+
     cachedAccessToken = credential.accessToken;
-    return { user: result.user, accessToken: cachedAccessToken };
+    return {
+      user: result.user,
+      accessToken: cachedAccessToken,
+      driveEmail: check.email,
+    };
   } finally {
     isSigningIn = false;
   }

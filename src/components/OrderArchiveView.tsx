@@ -86,18 +86,16 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
   const [videoUrl, setVideoUrl] = useState<string>('');
   const [auditNotes, setAuditNotes] = useState('');
   const [busy, setBusy] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [uploadingDrive, setUploadingDrive] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [deleteFeedback, setDeleteFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   const videoPlayerRef = useRef<HTMLVideoElement | null>(null);
-
-  useEffect(() => {
-    if (initialOrderId) {
-      setSelectedOrderId(initialOrderId);
-    } else if (!selectedOrderId && orders.length > 0) {
-      setSelectedOrderId(orders[0].id);
-    }
-  }, [initialOrderId, orders, selectedOrderId]);
+  const lastInitialOrderIdRef = useRef<string | null>(null);
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -120,6 +118,20 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
       );
     });
   }, [orders, searchQuery, statusFilter, stationFilter, platformFilter]);
+
+  useEffect(() => {
+    if (initialOrderId && initialOrderId !== lastInitialOrderIdRef.current) {
+      if (orders.some((o) => o.id === initialOrderId)) {
+        lastInitialOrderIdRef.current = initialOrderId;
+        setSelectedOrderId(initialOrderId);
+        return;
+      }
+    }
+    if (selectedOrderId && orders.some((o) => o.id === selectedOrderId)) {
+      return;
+    }
+    setSelectedOrderId(filteredOrders[0]?.id || orders[0]?.id || null);
+  }, [initialOrderId, orders, filteredOrders, selectedOrderId]);
 
   const selectedOrder = useMemo(
     () => orders.find((o) => o.id === selectedOrderId) || null,
@@ -206,14 +218,30 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
     }
   };
 
-  const handleDeleteOrder = async (orderId: string) => {
+  const handleDeleteOrder = async (order: PackingOrder) => {
     setBusy(true);
+    setDeletingId(order.id);
+    setDeleteFeedback(null);
     try {
-      await deletePackingOrder(orderId);
-      if (selectedOrderId === orderId) {
-        setSelectedOrderId(null);
+      await deletePackingOrder(order.id, uid, order.localClipKey);
+      if (selectedOrderId === order.id) {
+        const nextOrder = filteredOrders.find((o) => o.id !== order.id) || null;
+        setSelectedOrderId(nextOrder ? nextOrder.id : null);
       }
+      setDeleteFeedback({
+        type: 'success',
+        message: `Arsip pesanan ${order.orderNumber} berhasil dihapus.`,
+      });
+    } catch (err) {
+      setDeleteFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? `Gagal menghapus arsip: ${err.message}`
+            : 'Gagal menghapus arsip pesanan. Silakan coba lagi.',
+      });
     } finally {
+      setDeletingId(null);
       setBusy(false);
     }
   };
@@ -344,6 +372,25 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
         </div>
       </div>
 
+      {deleteFeedback && (
+        <div
+          className={`px-4 py-3 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+            deleteFeedback.type === 'success'
+              ? 'bg-emerald-950/60 border-emerald-800 text-emerald-200'
+              : 'bg-rose-950/60 border-rose-800 text-rose-200'
+          }`}
+        >
+          <span>{deleteFeedback.message}</span>
+          <button
+            type="button"
+            onClick={() => setDeleteFeedback(null)}
+            className="text-[11px] underline opacity-80 hover:opacity-100 cursor-pointer"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
+
       {/* Main Split: Orders Table (Left) & Synchronized Playback/Audit (Right) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Table */}
@@ -371,7 +418,8 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
                     <th className="py-2.5 px-3">Platform</th>
                     <th className="py-2.5 px-3">Stasiun / CCTV</th>
                     <th className="py-2.5 px-3 text-right">Durasi</th>
-                    <th className="py-2.5 px-4 text-right">Status</th>
+                    <th className="py-2.5 px-3 text-right">Status</th>
+                    <th className="py-2.5 px-4 text-right">Aksi</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 text-xs">
@@ -423,7 +471,7 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
                         <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-300">
                           {ord.durationSec > 0 ? formatDuration(ord.durationSec) : '—'}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
                           <span
                             className={`font-medium ${
                               ord.status === 'completed'
@@ -443,6 +491,21 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
                               ? 'Merekam'
                               : 'Menunggu'}
                           </span>
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteOrder(ord);
+                            }}
+                            title={`Hapus arsip ${ord.orderNumber}`}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-rose-400 hover:text-rose-200 hover:bg-rose-950/60 border border-rose-900/50 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>{deletingId === ord.id ? '...' : 'Hapus'}</span>
+                          </button>
                         </td>
                       </tr>
                     );
@@ -483,11 +546,12 @@ export const OrderArchiveView: React.FC<OrderArchiveViewProps> = ({
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => handleDeleteOrder(selectedOrder.id)}
+                    onClick={() => void handleDeleteOrder(selectedOrder)}
                     title="Hapus arsip pesanan"
-                    className="p-2 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-rose-300 bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/70 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{deletingId === selectedOrder.id ? 'Menghapus...' : 'Hapus Arsip'}</span>
                   </button>
                 </div>
               </div>

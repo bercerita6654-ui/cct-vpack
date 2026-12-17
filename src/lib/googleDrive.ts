@@ -27,6 +27,35 @@ export interface DriveUploadResult {
   webViewLink: string;
 }
 
+export async function verifyDriveAccess(
+  accessToken: string
+): Promise<{ ok: boolean; reason?: 'insufficient_scope' | 'unauthorized'; email?: string }> {
+  try {
+    const res = await fetch(
+      'https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)',
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+        },
+      }
+    );
+    if (res.status === 401) {
+      return { ok: false, reason: 'unauthorized' };
+    }
+    if (res.status === 403) {
+      return { ok: false, reason: 'insufficient_scope' };
+    }
+    if (!res.ok) {
+      return { ok: true };
+    }
+    const data = (await res.json()) as { user?: { emailAddress?: string } };
+    return { ok: true, email: data.user?.emailAddress };
+  } catch {
+    // Allow login to proceed if network probe temporarily fails
+    return { ok: true };
+  }
+}
+
 export async function uploadVideoToDrive(params: {
   accessToken: string;
   blob: Blob;
