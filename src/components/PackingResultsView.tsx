@@ -328,15 +328,14 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
         return;
       }
 
-      const fileName = formatOrderVideoFileName(
-        selectedOrder.orderNumber,
-        selectedOrder.completedAtIso || selectedOrder.startedAtIso
-      );
+      const sessionDate = selectedOrder.completedAtIso || selectedOrder.startedAtIso || new Date();
+      const fileName = formatOrderVideoFileName(selectedOrder.orderNumber, sessionDate);
       const result = await uploadVideoToDrive({
         accessToken: token,
         blob: localClip.videoBlob,
         fileName,
         folderId: DEFAULT_DRIVE_FOLDER_ID,
+        dateInput: sessionDate,
         description: `Rekaman hasil packing No. Pemesanan ${selectedOrder.orderNumber}`,
       });
 
@@ -351,13 +350,13 @@ export const PackingResultsView: React.FC<PackingResultsViewProps> = ({
         }),
         addTimelineEvent(uid, selectedOrder, {
           eventType: 'cctv_sync',
-          label: `Video hasil packing diunggah ke Google Drive (${result.name})`,
+          label: `Video hasil packing diunggah ke Google Drive (${result.folderName}/${result.name})`,
           elapsedSec: selectedOrder.durationSec,
           source: 'both',
         }),
       ]);
 
-      setFeedback('Video hasil packing berhasil disimpan ke Google Drive.');
+      setFeedback(`Video hasil packing berhasil disimpan ke folder Google Drive "${result.folderName}".`);
     } catch (err) {
       if (err instanceof DriveAuthError) {
         onDriveAuthExpired();

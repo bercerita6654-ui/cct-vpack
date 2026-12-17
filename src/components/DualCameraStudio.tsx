@@ -40,9 +40,9 @@ import {
   updateStationStatus,
 } from '../lib/firestoreService';
 import {
-  DEFAULT_DRIVE_FOLDER_ID,
   DEFAULT_DRIVE_FOLDER_URL,
   DriveAuthError,
+  formatDailyDriveFolderName,
   formatOrderVideoFileName,
   uploadVideoToDrive,
 } from '../lib/googleDrive';
@@ -702,15 +702,13 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
   ) => {
     setUploadingDrive(true);
     try {
-      const fileName = formatOrderVideoFileName(
-        order.orderNumber,
-        order.completedAtIso || new Date()
-      );
+      const sessionDate = order.completedAtIso || order.startedAtIso || new Date();
+      const fileName = formatOrderVideoFileName(order.orderNumber, sessionDate);
       const result = await uploadVideoToDrive({
         accessToken: tokenToUse,
         blob,
         fileName,
-        folderId: DEFAULT_DRIVE_FOLDER_ID,
+        dateInput: sessionDate,
         description: `Rekaman packing No. Pemesanan ${order.orderNumber} (${order.stationCode} ↔ ${order.cctvChannelCode}) oleh ${order.operatorName}`,
       });
 
@@ -724,7 +722,7 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
         }),
         addTimelineEvent(uid, order, {
           eventType: 'cctv_sync',
-          label: `Video tersimpan otomatis ke Google Drive (${result.name})`,
+          label: `Video tersimpan otomatis ke Google Drive (${result.folderName}/${result.name})`,
           elapsedSec: durationSec,
           source: 'both',
         }),
@@ -733,7 +731,7 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
       setLastUploadedUrl(result.webViewLink);
       setPendingUploadOrder(null);
       setStatusBanner(
-        `Rekaman ${order.orderNumber} (${formatDuration(durationSec)}) otomatis tersimpan ke Google Drive.`
+        `Rekaman ${order.orderNumber} (${formatDuration(durationSec)}) tersimpan di folder Google Drive "${result.folderName}".`
       );
     } catch (err) {
       if (err instanceof DriveAuthError) {
@@ -1235,7 +1233,7 @@ export const DualCameraStudio: React.FC<DualCameraStudioProps> = ({
             rel="noreferrer"
             className="inline-flex items-center gap-1 font-mono text-slate-400 hover:text-amber-400 transition-colors"
           >
-            <span>Folder Drive: {DEFAULT_DRIVE_FOLDER_ID.slice(0, 12)}...</span>
+            <span>Folder Harian Drive: {formatDailyDriveFolderName()}</span>
             <ExternalLink className="w-3 h-3" />
           </a>
         </div>
