@@ -1,8 +1,9 @@
-import { LocalMediaClip, SnapshotRecord } from '../types/packing';
+import { LocalMediaClip, LocalUnboxingRecord, SnapshotRecord } from '../types/packing';
 
 const DB_NAME = 'PackGuardMediaVault';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'clips';
+const UNBOXING_STORE_NAME = 'unboxingClips';
 
 function openVault(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -11,6 +12,9 @@ function openVault(): Promise<IDBDatabase> {
       const db = request.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'clipKey' });
+      }
+      if (!db.objectStoreNames.contains(UNBOXING_STORE_NAME)) {
+        db.createObjectStore(UNBOXING_STORE_NAME, { keyPath: 'id' });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -106,6 +110,61 @@ export async function deleteClipMedia(clipKey: string): Promise<void> {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const store = tx.objectStore(STORE_NAME);
     store.delete(clipKey);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+export async function saveUnboxingRecord(record: LocalUnboxingRecord): Promise<void> {
+  const db = await openVault();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(UNBOXING_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(UNBOXING_STORE_NAME);
+    store.put(record);
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error);
+    };
+  });
+}
+
+export async function listUnboxingRecords(): Promise<LocalUnboxingRecord[]> {
+  const db = await openVault();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(UNBOXING_STORE_NAME, 'readonly');
+    const store = tx.objectStore(UNBOXING_STORE_NAME);
+    const req = store.getAll();
+    req.onsuccess = () => {
+      db.close();
+      const rows = ((req.result as LocalUnboxingRecord[] | undefined) ?? []).sort((a, b) =>
+        b.recordedAtIso.localeCompare(a.recordedAtIso)
+      );
+      resolve(rows);
+    };
+    req.onerror = () => {
+      db.close();
+      reject(req.error);
+    };
+  });
+}
+
+export async function deleteUnboxingRecord(id: string): Promise<void> {
+  if (!id) return;
+  const db = await openVault();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(UNBOXING_STORE_NAME, 'readwrite');
+    const store = tx.objectStore(UNBOXING_STORE_NAME);
+    store.delete(id);
     tx.oncomplete = () => {
       db.close();
       resolve();

@@ -1,0 +1,1215 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  Download,
+  HardDrive,
+  PackageOpen,
+  Play,
+  RotateCcw,
+  Save,
+  ScanBarcode,
+  Search,
+  Square,
+  Trash2,
+  Video,
+  X,
+} from 'lucide-react';
+import {
+  LocalUnboxingRecord,
+  PackingCamera,
+  SnapshotRecord,
+  StreamSource,
+  UnboxingCondition,
+} from '../types/packing';
+import {
+  deleteUnboxingRecord,
+  listUnboxingRecords,
+  saveUnboxingRecord,
+} from '../lib/mediaVault';
+import { formatOrderVideoFileName } from '../lib/googleDrive';
+import {
+  detectMarketplaceFromCode,
+  getMarketplaceBadgeText,
+} from '../lib/orderDetection';
+import { CameraCanvasFeed } from './CameraCanvasFeed';
+
+interface UnboxingRecorderViewProps {
+  operatorName: string;
+  cameras: PackingCamera[];
+  onGoToCameras: () => void;
+}
+
+interface PendingUnboxingReview {
+  orderNumber: string;
+  blob: Blob | null;
+  blobUrl: string | null;
+  mimeType: string;
+  durationSec: number;
+  cameraLabel: string;
+  snapshots: SnapshotRecord[];
+  recordedAtIso: string;
+}
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function toLocalDateKey(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatDateTime(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return `${d.toLocaleDateString('id-ID')} ${d.toLocaleTimeString('id-ID', {
+    hour: '2-digit',
+    minute: '2-digit',
+  })}`;
+}
+
+function drawUnboxingCompositorFrame(
+  comp: HTMLCanvasElement | null,
+  mainCanvas: HTMLCanvasElement | null,
+  pipCanvas: HTMLCanvasElement | null
+) {
+  if (!comp || !mainCanvas) return;
+  const ctx = comp.getContext('2d');
+  if (!ctx) return;
+
+  const w = comp.width;
+  const h = comp.height;
+  ctx.fillStyle = '#090d16';
+  ctx.fillRect(0, 0, w, h);
+
+  // Main 16:9 unboxing camera full-frame
+  ctx.drawImage(mainCanvas, 0, 0, w, h);
+
+  // Optional secondary 16:9 PiP camera above the bottom OSD bar
+  if (pipCanvas) {
+    const pipW = 384;
+    const pipH = 216;
+    const pipX = w - pipW - 20;
+    const pipY = h - pipH - 80;
+
+    ctx.fillStyle = 'rgba(9, 13, 22, 0.92)';
+    ctx.fillRect(pipX - 4, pipY - 4, pipW + 8, pipH + 8);
+    ctx.drawImage(pipCanvas, pipX, pipY, pipW, pipH);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(pipX - 1, pipY - 1, pipW + 2, pipH + 2);
+  }
+}
+
+export const UnboxingRecorderView: React.FC<UnboxingRecorderViewProps> = ({
+  operatorName,
+  cameras,
+  onGoToCameras,
+}) => {
+  const [scanInput, setScanInput] = useState('');
+  const [activeOrderNumber, setActiveOrderNumber] = useState('');
+  const [selectedCamKey, setSelectedCamKey] = useState<string>('default_webcam');
+  const [selectedPipCamKey, setSelectedPipCamKey] = useState<string>('none');
+  const [osdWatermark, setOsdWatermark] = useState(true);
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [sessionSnapshots, setSessionSnapshots] = useState<SnapshotRecord[]>([]);
+  const [statusBanner, setStatusBanner] = useState('');
+
+  const [pendingReview, setPendingReview] = useState<PendingUnboxingReview | null>(null);
+  const [reviewCondition, setReviewCondition] = useState<UnboxingCondition>('complete');
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [savingLocal, setSavingLocal] = useState(false);
+
+  // Local archive state (IndexedDB only)
+  const [records, setRecords] = useState<LocalUnboxingRecord[]>([]);
+  const [loadingRecords, setLoadingRecords] = useState(true);
+  const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [conditionFilter, setConditionFilter] = useState<'all' | UnboxingCondition>('all');
+  const [playbackUrl, setPlaybackUrl] = useState('');
+
+  const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compositorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const startTimeRef = useRef<number>(0);
+  const elapsedRef = useRef<number>(0);
+  const pendingReviewUrlRef = useRef<string | null>(null);
+  const scanInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeCameras = useMemo(() => cameras.filter((c) => c.isActive), [cameras]);
+
+  // Default to first active registered camera when available
+  useEffect(() => {
+    if (
+      selectedCamKey === 'default_webcam' &&
+      activeCameras.length > 0
+    ) {
+      setSelectedCamKey(activeCameras[0].id);
+    }
+  }, [activeCameras, selectedCamKey]);
+
+  const resolvedMainCamera = useMemo(() => {
+    if (selectedCamKey === 'default_webcam') {
+      return {
+        label: 'Kamera Unboxing Utama',
+        code: 'UNBOX-CAM-01',
+        streamSource: 'webcam' as StreamSource,
+        deviceId: '',
+        streamUrl: '',
+      };
+    }
+    if (selectedCamKey === 'simulation_demo') {
+      return {
+        label: 'Simulasi Meja Unboxing',
+        code: 'SIM-UNBOX',
+        streamSource: 'simulation' as StreamSource,
+        deviceId: '',
+        streamUrl: '',
+      };
+    }
+    const found = activeCameras.find((c) => c.id === selectedCamKey);
+    if (found) {
+      return {
+        label: found.name,
+        code: found.code,
+        streamSource: found.streamSource,
+        deviceId: found.deviceId,
+        streamUrl: found.streamUrl,
+      };
+    }
+    return {
+      label: 'Kamera Unboxing Utama',
+      code: 'UNBOX-CAM-01',
+      streamSource: 'webcam' as StreamSource,
+      deviceId: '',
+      streamUrl: '',
+    };
+  }, [selectedCamKey, activeCameras]);
+
+  const resolvedPipCamera = useMemo(() => {
+    if (selectedPipCamKey === 'none') return null;
+    const found = activeCameras.find((c) => c.id === selectedPipCamKey);
+    if (!found) return null;
+    return {
+      label: found.name,
+      code: found.code,
+      streamSource: found.streamSource,
+      deviceId: found.deviceId,
+      streamUrl: found.streamUrl,
+    };
+  }, [selectedPipCamKey, activeCameras]);
+
+  const refreshLocalRecords = async (preferId?: string) => {
+    try {
+      const list = await listUnboxingRecords();
+      setRecords(list);
+      if (preferId) {
+        setSelectedRecordId(preferId);
+      } else if (!selectedRecordId && list.length > 0) {
+        setSelectedRecordId(list[0].id);
+      }
+    } finally {
+      setLoadingRecords(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshLocalRecords();
+    return () => {
+      if (pendingReviewUrlRef.current) {
+        URL.revokeObjectURL(pendingReviewUrlRef.current);
+      }
+    };
+  }, []);
+
+  // Compositor draw loop & timer while recording
+  useEffect(() => {
+    if (!isRecording) return;
+
+    const timer = window.setInterval(() => {
+      const secs = Math.floor((Date.now() - startTimeRef.current) / 1000);
+      elapsedRef.current = secs;
+      setElapsedSec(secs);
+    }, 250);
+
+    let rafId = 0;
+    const drawLoop = () => {
+      drawUnboxingCompositorFrame(
+        compositorCanvasRef.current,
+        mainCanvasRef.current,
+        resolvedPipCamera ? pipCanvasRef.current : null
+      );
+      rafId = requestAnimationFrame(drawLoop);
+    };
+    rafId = requestAnimationFrame(drawLoop);
+
+    return () => {
+      clearInterval(timer);
+      cancelAnimationFrame(rafId);
+    };
+  }, [isRecording, resolvedPipCamera]);
+
+  const filteredRecords = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return records.filter((rec) => {
+      if (conditionFilter !== 'all' && rec.condition !== conditionFilter) return false;
+      if (dateFrom || dateTo) {
+        const dt = new Date(rec.recordedAtIso);
+        if (Number.isNaN(dt.getTime())) return false;
+        const key = toLocalDateKey(dt);
+        if (dateFrom && key < dateFrom) return false;
+        if (dateTo && key > dateTo) return false;
+      }
+      if (!q) return true;
+      const platformText = getMarketplaceBadgeText(rec.orderNumber).toLowerCase();
+      return (
+        rec.orderNumber.toLowerCase().includes(q) ||
+        rec.notes.toLowerCase().includes(q) ||
+        rec.operatorName.toLowerCase().includes(q) ||
+        platformText.includes(q)
+      );
+    });
+  }, [records, searchQuery, dateFrom, dateTo, conditionFilter]);
+
+  const selectedRecord = useMemo(
+    () => records.find((r) => r.id === selectedRecordId) || null,
+    [records, selectedRecordId]
+  );
+
+  useEffect(() => {
+    if (selectedRecord && records.some((r) => r.id === selectedRecord.id)) {
+      return;
+    }
+    setSelectedRecordId(filteredRecords[0]?.id || records[0]?.id || null);
+  }, [records, filteredRecords, selectedRecord]);
+
+  useEffect(() => {
+    if (!selectedRecord?.videoBlob) {
+      setPlaybackUrl('');
+      return;
+    }
+    const url = URL.createObjectURL(selectedRecord.videoBlob);
+    setPlaybackUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [selectedRecord?.id, selectedRecord?.videoBlob]);
+
+  const stopRecorderOnly = (): Promise<{ blob: Blob | null; mimeType: string }> =>
+    new Promise((resolve) => {
+      const rec = mediaRecorderRef.current;
+      if (!rec || rec.state === 'inactive') {
+        resolve({ blob: null, mimeType: 'video/webm' });
+        return;
+      }
+      const mime = rec.mimeType || 'video/webm';
+      rec.onstop = () => {
+        if (recordedChunksRef.current.length > 0) {
+          const blob = new Blob(recordedChunksRef.current, { type: mime });
+          resolve({ blob, mimeType: mime });
+        } else {
+          resolve({ blob: null, mimeType: mime });
+        }
+      };
+      rec.stop();
+    });
+
+  const startUnboxingRecording = (orderCode: string) => {
+    const clean = orderCode.trim();
+    if (!clean) {
+      setStatusBanner('Masukkan atau scan No. Resi / No. Pemesanan terlebih dahulu.');
+      return;
+    }
+
+    setActiveOrderNumber(clean);
+    setSessionSnapshots([]);
+    elapsedRef.current = 0;
+    setElapsedSec(0);
+    startTimeRef.current = Date.now();
+    recordedChunksRef.current = [];
+
+    const comp = compositorCanvasRef.current;
+    if (comp && typeof MediaRecorder !== 'undefined') {
+      const stream = comp.captureStream(20);
+      const mimeTypes = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+      const chosenMime = mimeTypes.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.start(250);
+      mediaRecorderRef.current = recorder;
+    }
+
+    setIsRecording(true);
+    setStatusBanner(
+      `Sedang merekam video unboxing untuk ${clean} (hanya tersimpan di lokal perangkat).`
+    );
+  };
+
+  const stopAndAutoSaveUnboxing = async (): Promise<{
+    prevOrder: string;
+    durationSec: number;
+  } | null> => {
+    if (!isRecording || !activeOrderNumber) return null;
+    const prevOrder = activeOrderNumber;
+    const finalDuration = Math.max(1, elapsedRef.current);
+    const snapshotsCopy = [...sessionSnapshots];
+    const camLabel = resolvedPipCamera
+      ? `${resolvedMainCamera.code} + ${resolvedPipCamera.code}`
+      : resolvedMainCamera.code;
+
+    const { blob, mimeType } = await stopRecorderOnly();
+    mediaRecorderRef.current = null;
+    recordedChunksRef.current = [];
+    setIsRecording(false);
+
+    const rec: LocalUnboxingRecord = {
+      id: `unbox_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      orderNumber: prevOrder,
+      condition: 'complete',
+      notes: 'Tersimpan otomatis saat scan resi unboxing berikutnya.',
+      operatorName,
+      cameraLabel: camLabel,
+      durationSec: finalDuration,
+      snapshots: snapshotsCopy,
+      videoBlob: blob ?? undefined,
+      mimeType,
+      recordedAtIso: new Date().toISOString(),
+    };
+    await saveUnboxingRecord(rec);
+    await refreshLocalRecords(rec.id);
+
+    return { prevOrder, durationSec: finalDuration };
+  };
+
+  const handleScanOrStart = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const targetCode = (scanInput.trim() || activeOrderNumber.trim()).trim();
+    if (!targetCode) {
+      setStatusBanner('Scan barcode atau ketik No. Resi / No. Pemesanan untuk mulai rekam unboxing.');
+      scanInputRef.current?.focus();
+      return;
+    }
+
+    if (pendingReview) {
+      setStatusBanner('Selesaikan pop-up review video unboxing saat ini sebelum merekam lagi.');
+      return;
+    }
+
+    if (isRecording) {
+      if (targetCode.toLowerCase() === activeOrderNumber.trim().toLowerCase()) {
+        setStatusBanner(
+          `Rekaman unboxing ${activeOrderNumber} sedang berjalan. Tekan Spasi untuk stop & review, atau scan resi berbeda untuk lanjut otomatis.`
+        );
+        setScanInput('');
+        return;
+      }
+
+      const prevSaved = await stopAndAutoSaveUnboxing();
+      setScanInput('');
+      startUnboxingRecording(targetCode);
+      if (prevSaved) {
+        setStatusBanner(
+          `Unboxing ${prevSaved.prevOrder} (${formatDuration(
+            prevSaved.durationSec
+          )}) tersimpan di lokal. Otomatis mulai rekam unboxing ${targetCode}.`
+        );
+      }
+      return;
+    }
+
+    setScanInput('');
+    startUnboxingRecording(targetCode);
+  };
+
+  const handleStopForReview = async () => {
+    if (!isRecording || !activeOrderNumber) return;
+    const finalDuration = Math.max(1, elapsedRef.current);
+    const { blob, mimeType } = await stopRecorderOnly();
+    mediaRecorderRef.current = null;
+    recordedChunksRef.current = [];
+    setIsRecording(false);
+
+    if (pendingReviewUrlRef.current) {
+      URL.revokeObjectURL(pendingReviewUrlRef.current);
+      pendingReviewUrlRef.current = null;
+    }
+    const blobUrl = blob ? URL.createObjectURL(blob) : null;
+    pendingReviewUrlRef.current = blobUrl;
+
+    const camLabel = resolvedPipCamera
+      ? `${resolvedMainCamera.code} + ${resolvedPipCamera.code}`
+      : resolvedMainCamera.code;
+
+    setReviewCondition('complete');
+    setReviewNotes('');
+    setPendingReview({
+      orderNumber: activeOrderNumber,
+      blob,
+      blobUrl,
+      mimeType,
+      durationSec: finalDuration,
+      cameraLabel: camLabel,
+      snapshots: [...sessionSnapshots],
+      recordedAtIso: new Date().toISOString(),
+    });
+    setStatusBanner(
+      `Rekaman unboxing ${activeOrderNumber} berhenti (${formatDuration(finalDuration)}). Tinjau video sebelum disimpan ke lokal.`
+    );
+  };
+
+  const clearPendingReview = () => {
+    if (pendingReviewUrlRef.current) {
+      URL.revokeObjectURL(pendingReviewUrlRef.current);
+      pendingReviewUrlRef.current = null;
+    }
+    setPendingReview(null);
+  };
+
+  const handleConfirmSaveLocal = async () => {
+    if (!pendingReview) return;
+    setSavingLocal(true);
+    try {
+      const rec: LocalUnboxingRecord = {
+        id: `unbox_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        orderNumber: pendingReview.orderNumber,
+        condition: reviewCondition,
+        notes: reviewNotes.trim(),
+        operatorName,
+        cameraLabel: pendingReview.cameraLabel,
+        durationSec: pendingReview.durationSec,
+        snapshots: pendingReview.snapshots,
+        videoBlob: pendingReview.blob ?? undefined,
+        mimeType: pendingReview.mimeType,
+        recordedAtIso: pendingReview.recordedAtIso,
+      };
+      await saveUnboxingRecord(rec);
+      await refreshLocalRecords(rec.id);
+      setStatusBanner(
+        `Video unboxing ${rec.orderNumber} (${formatDuration(
+          rec.durationSec
+        )}) tersimpan di penyimpanan lokal perangkat (tidak diunggah ke Google Drive).`
+      );
+      clearPendingReview();
+    } finally {
+      setSavingLocal(false);
+    }
+  };
+
+  const handleRetake = () => {
+    if (!pendingReview) return;
+    const orderNum = pendingReview.orderNumber;
+    clearPendingReview();
+    startUnboxingRecording(orderNum);
+  };
+
+  const handleCaptureSnapshot = () => {
+    if (!compositorCanvasRef.current || !activeOrderNumber) return;
+    drawUnboxingCompositorFrame(
+      compositorCanvasRef.current,
+      mainCanvasRef.current,
+      resolvedPipCamera ? pipCanvasRef.current : null
+    );
+    const dataUrl = compositorCanvasRef.current.toDataURL('image/jpeg', 0.85);
+    const snap: SnapshotRecord = {
+      id: `usnap_${Date.now()}`,
+      orderNumber: activeOrderNumber,
+      elapsedSec: elapsedRef.current,
+      capturedAtIso: new Date().toISOString(),
+      sourceLabel: resolvedMainCamera.code,
+      dataUrl,
+    };
+    setSessionSnapshots((prev) => [...prev, snap]);
+    setStatusBanner(
+      `Foto bukti unboxing ${activeOrderNumber} diambil (${formatDuration(elapsedRef.current)}).`
+    );
+  };
+
+  const handleDeleteLocalRecord = async (rec: LocalUnboxingRecord) => {
+    await deleteUnboxingRecord(rec.id);
+    if (selectedRecordId === rec.id) {
+      setSelectedRecordId(null);
+    }
+    await refreshLocalRecords();
+    setStatusBanner(`Rekaman unboxing lokal ${rec.orderNumber} telah dihapus.`);
+  };
+
+  // Spacebar shortcut for start/stop unboxing recording
+  const shortcutRef = useRef<{
+    isRecording: boolean;
+    hasOrder: boolean;
+    hasPendingReview: boolean;
+    onStart: () => void;
+    onStop: () => void;
+  }>({
+    isRecording: false,
+    hasOrder: false,
+    hasPendingReview: false,
+    onStart: () => {},
+    onStop: () => {},
+  });
+
+  shortcutRef.current = {
+    isRecording,
+    hasOrder: Boolean(scanInput.trim() || activeOrderNumber.trim()),
+    hasPendingReview: Boolean(pendingReview),
+    onStart: () => {
+      void handleScanOrStart();
+    },
+    onStop: () => {
+      void handleStopForReview();
+    },
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (shortcutRef.current.hasPendingReview) return;
+      if (shortcutRef.current.isRecording) {
+        e.preventDefault();
+        shortcutRef.current.onStop();
+      } else if (shortcutRef.current.hasOrder) {
+        e.preventDefault();
+        shortcutRef.current.onStart();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const currentCodePreview = scanInput.trim() || activeOrderNumber.trim();
+  const detectedPlatform = currentCodePreview
+    ? detectMarketplaceFromCode(currentCodePreview)
+    : null;
+
+  return (
+    <div className="space-y-6">
+      {/* Hidden 16:9 Compositor Canvas (1280x720) */}
+      <canvas ref={compositorCanvasRef} width={1280} height={720} className="hidden" />
+
+      {/* Top Controls & Local-Only Storage Notice */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <PackageOpen className="w-5 h-5 text-sky-400" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Studio Rekam Video Unboxing Paket
+              </h2>
+              <p className="text-xs text-slate-400">
+                Khusus perekaman pembukaan paket retur / barang masuk · rasio 16:9 WebM
+              </p>
+            </div>
+          </div>
+
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-sky-950/60 border border-sky-800/70 text-xs text-sky-300 font-medium">
+            <HardDrive className="w-3.5 h-3.5" />
+            <span>Hanya Tersimpan Lokal · Tidak Diunggah ke Google Drive</span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+          <form onSubmit={handleScanOrStart} className="lg:col-span-6 space-y-1.5">
+            <label
+              htmlFor="unboxing-scan-input"
+              className="block text-xs font-medium text-slate-400"
+            >
+              Scan Barcode / Masukkan No. Resi Unboxing
+            </label>
+            <div className="flex gap-2">
+              <div className="relative flex-1">
+                <ScanBarcode className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  id="unboxing-scan-input"
+                  ref={scanInputRef}
+                  type="text"
+                  value={scanInput}
+                  onChange={(e) => setScanInput(e.target.value)}
+                  placeholder="Scan resi Shopee / Tokopedia / TikTok untuk mulai unboxing..."
+                  className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+                />
+              </div>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-sky-500 text-slate-950 rounded-lg hover:bg-sky-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>{isRecording ? 'Ganti & Rekam Baru' : 'Mulai Rekam'}</span>
+              </button>
+            </div>
+            {currentCodePreview && (
+              <div className="text-[11px] flex items-center gap-2 pt-0.5">
+                <span className="text-slate-400 font-mono">Resi aktif: {currentCodePreview}</span>
+                {detectedPlatform && (
+                  <span
+                    className={`font-medium ${
+                      detectedPlatform === 'Shopee'
+                        ? 'text-orange-400'
+                        : detectedPlatform === 'Tokopedia / TikTok Shop'
+                        ? 'text-emerald-400'
+                        : 'text-slate-300'
+                    }`}
+                  >
+                    · {getMarketplaceBadgeText(currentCodePreview)}
+                  </span>
+                )}
+              </div>
+            )}
+          </form>
+
+          <div className="lg:col-span-3 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor="unboxing-cam-select"
+                className="block text-xs font-medium text-slate-400"
+              >
+                Kamera Unboxing (Utama)
+              </label>
+              <button
+                type="button"
+                onClick={onGoToCameras}
+                className="text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+              >
+                Daftar Kamera
+              </button>
+            </div>
+            <select
+              id="unboxing-cam-select"
+              disabled={isRecording}
+              value={selectedCamKey}
+              onChange={(e) => setSelectedCamKey(e.target.value)}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-500 disabled:opacity-60"
+            >
+              {activeCameras.map((cam) => (
+                <option key={cam.id} value={cam.id}>
+                  {cam.code} · {cam.name}
+                </option>
+              ))}
+              <option value="default_webcam">Kamera Utama Perangkat (Webcam)</option>
+              <option value="simulation_demo">Mode Simulasi Meja (Demo)</option>
+            </select>
+          </div>
+
+          <div className="lg:col-span-3 space-y-1.5">
+            <label
+              htmlFor="unboxing-pip-select"
+              className="block text-xs font-medium text-slate-400"
+            >
+              Kamera Kedua (PiP Opsional)
+            </label>
+            <select
+              id="unboxing-pip-select"
+              disabled={isRecording}
+              value={selectedPipCamKey}
+              onChange={(e) => setSelectedPipCamKey(e.target.value)}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200 focus:outline-none focus:border-sky-500 disabled:opacity-60"
+            >
+              <option value="none">Tanpa Kamera Kedua (1 Kamera Penuh)</option>
+              {activeCameras
+                .filter((cam) => cam.id !== selectedCamKey)
+                .map((cam) => (
+                  <option key={cam.id} value={cam.id}>
+                    {cam.code} · {cam.name}
+                  </option>
+                ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/80 text-xs">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={osdWatermark}
+                onChange={(e) => {
+                  setOsdWatermark(e.target.checked);
+                  e.currentTarget.blur();
+                }}
+                disabled={isRecording}
+                className="rounded border-slate-700 bg-slate-950 accent-sky-500"
+              />
+              <span>Tampilkan watermark tanggal & no. resi pada video</span>
+            </label>
+            <span className="text-slate-400">
+              Shortcut: tekan <kbd className="px-1.5 py-0.5 bg-slate-950 border border-slate-700 rounded font-mono text-[11px] text-sky-300">Spasi</kbd> untuk mulai / stop & review
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {isRecording && (
+              <span className="inline-flex items-center gap-2 px-3 py-1 bg-rose-950/70 border border-rose-800 rounded-lg text-xs font-mono text-rose-300 tabular-nums">
+                <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                REC UNBOXING · {formatDuration(elapsedSec)}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {statusBanner && (
+          <div className="text-xs text-slate-200 bg-slate-950 border border-slate-800 rounded-lg px-3.5 py-2">
+            {statusBanner}
+          </div>
+        )}
+      </div>
+
+      {/* Live Unboxing Camera + Action Bar */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        <div className="xl:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
+              <Camera className="w-4 h-4 text-sky-400" />
+              <span>{resolvedMainCamera.label}</span>
+              <span className="text-slate-500 font-mono">({resolvedMainCamera.code})</span>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400">16:9 HD · WebM Lokal</span>
+          </div>
+
+          <CameraCanvasFeed
+            role="packing"
+            channelLabel="UNBOXING"
+            stationCode={resolvedMainCamera.code}
+            orderNumber={activeOrderNumber || scanInput.trim() || undefined}
+            streamSource={resolvedMainCamera.streamSource}
+            deviceId={resolvedMainCamera.deviceId}
+            streamUrl={resolvedMainCamera.streamUrl}
+            isRecording={isRecording}
+            osdWatermark={osdWatermark}
+            orderPrefix="UNBOXING"
+            emptyOrderText="SIAP REKAM UNBOXING"
+            onCanvasReady={(c) => {
+              mainCanvasRef.current = c;
+            }}
+          />
+
+          {resolvedPipCamera && (
+            <div className="pt-1 space-y-1.5">
+              <div className="text-[11px] text-slate-400 font-mono">
+                Kamera Kedua (PiP): {resolvedPipCamera.code} · {resolvedPipCamera.label}
+              </div>
+              <CameraCanvasFeed
+                role="cctv"
+                channelLabel="UNBOXING-PIP"
+                stationCode={resolvedPipCamera.code}
+                orderNumber={activeOrderNumber || undefined}
+                streamSource={resolvedPipCamera.streamSource}
+                deviceId={resolvedPipCamera.deviceId}
+                streamUrl={resolvedPipCamera.streamUrl}
+                isRecording={isRecording}
+                osdWatermark={osdWatermark}
+                orderPrefix="UNBOXING"
+                emptyOrderText="KAMERA KEDUA"
+                compact
+                onCanvasReady={(c) => {
+                  pipCanvasRef.current = c;
+                }}
+              />
+            </div>
+          )}
+
+          {/* Primary Recorder Buttons */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
+            <div className="flex flex-wrap items-center gap-2">
+              {!isRecording ? (
+                <button
+                  type="button"
+                  onClick={() => void handleScanOrStart()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-sky-500 text-slate-950 rounded-lg hover:bg-sky-400 transition-colors cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>Mulai Rekam Unboxing</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleStopForReview()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-rose-600 text-white rounded-lg hover:bg-rose-500 transition-colors cursor-pointer"
+                >
+                  <Square className="w-3.5 h-3.5" />
+                  <span>Stop & Review (Spasi)</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={!isRecording}
+                onClick={handleCaptureSnapshot}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 text-slate-200 border border-slate-700 rounded-lg hover:bg-slate-700 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>Ambil Foto Bukti ({sessionSnapshots.length})</span>
+              </button>
+            </div>
+
+            <div className="text-[11px] font-mono text-slate-400">
+              {records.length} video tersimpan di perangkat
+            </div>
+          </div>
+
+          {sessionSnapshots.length > 0 && (
+            <div className="grid grid-cols-3 gap-2 pt-2">
+              {sessionSnapshots.map((snap) => (
+                <div
+                  key={snap.id}
+                  className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
+                >
+                  <img
+                    src={snap.dataUrl}
+                    alt={`Foto unboxing ${snap.orderNumber}`}
+                    className="w-full aspect-video object-cover"
+                  />
+                  <div className="px-2 py-1 text-[10px] font-mono text-slate-400">
+                    {formatDuration(snap.elapsedSec)}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Local Unboxing Archive List + Playback */}
+        <div className="xl:col-span-5 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
+            <div className="flex items-center gap-2">
+              <Video className="w-4 h-4 text-sky-400" />
+              <h3 className="text-sm font-semibold text-slate-100">
+                Arsip Video Unboxing Lokal
+              </h3>
+            </div>
+            <span className="text-xs font-mono text-slate-400 tabular-nums">
+              {filteredRecords.length} rekaman
+            </span>
+          </div>
+
+          {/* Search & Date Filter */}
+          <div className="space-y-2.5">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Cari No. Resi / catatan unboxing..."
+                className="w-full pl-8 pr-3 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                title="Dari tanggal"
+                className="px-2 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] font-mono text-slate-200 focus:outline-none focus:border-sky-500"
+              />
+              <input
+                type="date"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                title="Sampai tanggal"
+                className="px-2 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] font-mono text-slate-200 focus:outline-none focus:border-sky-500"
+              />
+              <select
+                value={conditionFilter}
+                onChange={(e) => setConditionFilter(e.target.value as 'all' | UnboxingCondition)}
+                className="px-2 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
+              >
+                <option value="all">Semua Kondisi</option>
+                <option value="complete">Sesuai / Lengkap</option>
+                <option value="issue">Ada Masalah</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Records List */}
+          {loadingRecords ? (
+            <div className="py-8 text-center text-xs text-slate-400 font-mono">
+              Memuat rekaman unboxing lokal...
+            </div>
+          ) : filteredRecords.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500 space-y-1">
+              <PackageOpen className="w-7 h-7 text-slate-600 mx-auto" />
+              <p>Belum ada video unboxing tersimpan secara lokal.</p>
+            </div>
+          ) : (
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-800/70 border border-slate-800 rounded-lg">
+              {filteredRecords.map((rec) => {
+                const isSel = rec.id === selectedRecord?.id;
+                const badge = getMarketplaceBadgeText(rec.orderNumber);
+                return (
+                  <div
+                    key={rec.id}
+                    onClick={() => setSelectedRecordId(rec.id)}
+                    className={`px-3 py-2.5 flex items-center justify-between gap-2 cursor-pointer transition-colors ${
+                      isSel ? 'bg-sky-500/10' : 'hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-mono font-semibold text-sky-300 truncate">
+                          {rec.orderNumber}
+                        </span>
+                        <span
+                          className={`text-[10px] font-medium ${
+                            rec.condition === 'complete'
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          {rec.condition === 'complete' ? 'Sesuai' : 'Bermasalah'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 font-mono truncate">
+                        {formatDateTime(rec.recordedAtIso)} · {formatDuration(rec.durationSec)} ·{' '}
+                        {badge}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteLocalRecord(rec);
+                      }}
+                      title={`Hapus rekaman lokal ${rec.orderNumber}`}
+                      className="p-1.5 text-rose-400 hover:text-rose-200 hover:bg-rose-950/60 rounded-md transition-colors cursor-pointer shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Selected Unboxing Playback */}
+          {selectedRecord && (
+            <div className="pt-3 border-t border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <div>
+                  <div className="font-mono font-semibold text-slate-100">
+                    {selectedRecord.orderNumber}
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    {selectedRecord.cameraLabel} · {formatDateTime(selectedRecord.recordedAtIso)}
+                  </div>
+                </div>
+                {playbackUrl && (
+                  <a
+                    href={playbackUrl}
+                    download={`UNBOXING-${formatOrderVideoFileName(
+                      selectedRecord.orderNumber,
+                      selectedRecord.recordedAtIso
+                    )}`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-slate-800 text-sky-300 border border-slate-700 rounded-lg hover:bg-slate-700 transition-colors"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Unduh WebM</span>
+                  </a>
+                )}
+              </div>
+
+              {playbackUrl ? (
+                <video
+                  src={playbackUrl}
+                  controls
+                  className="w-full aspect-video bg-slate-950 rounded-lg border border-slate-800 object-contain"
+                />
+              ) : (
+                <div className="aspect-video bg-slate-950 border border-slate-800 rounded-lg flex items-center justify-center text-xs text-slate-500">
+                  Video tidak tersedia.
+                </div>
+              )}
+
+              {selectedRecord.notes && (
+                <div className="text-xs text-slate-300 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+                  Catatan: {selectedRecord.notes}
+                </div>
+              )}
+
+              {selectedRecord.snapshots.length > 0 && (
+                <div className="grid grid-cols-2 gap-2">
+                  {selectedRecord.snapshots.map((snap) => (
+                    <div
+                      key={snap.id}
+                      className="bg-slate-950 border border-slate-800 rounded-lg overflow-hidden"
+                    >
+                      <img
+                        src={snap.dataUrl}
+                        alt={`Bukti unboxing ${snap.orderNumber}`}
+                        className="w-full aspect-video object-cover"
+                      />
+                      <div className="px-2 py-1 text-[10px] font-mono text-slate-400">
+                        {formatDuration(snap.elapsedSec)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Pre-Save Unboxing Review Pop-up Modal */}
+      {pendingReview && (
+        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-mono text-sky-400">
+                  Review Video Unboxing (Simpan Lokal)
+                </div>
+                <h3 className="text-base font-semibold text-slate-100 mt-0.5">
+                  No. Resi: {pendingReview.orderNumber} · {formatDuration(pendingReview.durationSec)}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={savingLocal}
+                onClick={clearPendingReview}
+                className="p-2 text-slate-400 hover:text-slate-200 rounded-lg cursor-pointer"
+                title="Tutup & buang rekaman"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4">
+              {pendingReview.blobUrl ? (
+                <div className="bg-black border border-slate-800 rounded-lg overflow-hidden">
+                  <video
+                    src={pendingReview.blobUrl}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="w-full aspect-video object-contain bg-black"
+                  />
+                </div>
+              ) : (
+                <div className="aspect-video bg-slate-950 border border-slate-800 rounded-lg flex items-center justify-center text-xs text-slate-400">
+                  Pratinjau video tidak tersedia untuk rekaman singkat ini.
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-slate-400">Kondisi Paket Saat Dibuka</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReviewCondition('complete')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                        reviewCondition === 'complete'
+                          ? 'bg-emerald-950/70 border-emerald-500 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Sesuai / Lengkap</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReviewCondition('issue')}
+                      className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors cursor-pointer ${
+                        reviewCondition === 'issue'
+                          ? 'bg-rose-950/70 border-rose-500 text-rose-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      <span>Ada Masalah</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="unboxing-review-notes"
+                    className="block text-xs font-medium text-slate-400"
+                  >
+                    Catatan Unboxing (Opsional)
+                  </label>
+                  <textarea
+                    id="unboxing-review-notes"
+                    rows={2}
+                    value={reviewNotes}
+                    onChange={(e) => setReviewNotes(e.target.value)}
+                    placeholder="Contoh: Isi lengkap sesuai resi retur / barang rusak..."
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                <span className="text-[11px] text-sky-300 inline-flex items-center gap-1.5">
+                  <HardDrive className="w-3.5 h-3.5" />
+                  Hanya disimpan di penyimpanan lokal perangkat (bukan Google Drive)
+                </span>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingLocal}
+                    onClick={clearPendingReview}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 text-slate-300 rounded-lg hover:bg-slate-700 cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Buang</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingLocal}
+                    onClick={handleRetake}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-slate-800 text-amber-300 border border-amber-500/40 rounded-lg hover:bg-slate-700 cursor-pointer disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Rekam Ulang</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingLocal}
+                    onClick={() => void handleConfirmSaveLocal()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-sky-500 text-slate-950 rounded-lg hover:bg-sky-400 cursor-pointer disabled:opacity-50"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{savingLocal ? 'Menyimpan...' : 'Simpan ke Lokal'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

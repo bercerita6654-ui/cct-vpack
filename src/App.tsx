@@ -9,6 +9,7 @@ import {
   MonitorPlay,
   Package,
   PackageCheck,
+  PackageOpen,
   Settings2,
   ShieldCheck,
   Video,
@@ -25,13 +26,14 @@ import {
 } from './lib/firestoreService';
 import { PackingCamera, PackingOrder, PackingStation } from './types/packing';
 import { DualCameraStudio } from './components/DualCameraStudio';
+import { UnboxingRecorderView } from './components/UnboxingRecorderView';
 import { CameraRegistryView } from './components/CameraRegistryView';
 import { PackingResultsView } from './components/PackingResultsView';
 import { OrderArchiveView } from './components/OrderArchiveView';
 import { MultiCameraGridView } from './components/MultiCameraGridView';
 import { StationsConfigView } from './components/StationsConfigView';
 
-type ActiveTab = 'recorder' | 'cameras' | 'results' | 'archive' | 'multiview' | 'stations';
+type ActiveTab = 'recorder' | 'unboxing' | 'cameras' | 'results' | 'archive' | 'multiview' | 'stations';
 
 export default function App() {
   const [authReady, setAuthReady] = useState(false);
@@ -190,6 +192,10 @@ export default function App() {
       title: 'Kamera Packing & Sinkronisasi CCTV',
       subtitle: 'Rekam bukti pengemasan dual-kamera berdasarkan nomor pemesanan',
     },
+    unboxing: {
+      title: 'Rekam Video Unboxing Paket (Lokal)',
+      subtitle: 'Rekam video pembukaan paket dan simpan secara lokal tanpa unggah ke Google Drive',
+    },
     cameras: {
       title: 'Daftar Kamera Packing & CCTV',
       subtitle: 'Pindai, daftarkan, dan uji kamera fisik USB/webcam atau IP stream agar siap dipilih',
@@ -330,6 +336,7 @@ export default function App() {
           {(
             [
               { id: 'recorder', label: 'Kamera Packing', icon: Camera },
+              { id: 'unboxing', label: 'Video Unboxing', icon: PackageOpen },
               { id: 'cameras', label: 'Daftar Kamera', icon: Video },
               { id: 'results', label: 'Hasil Packing', icon: PackageCheck },
               { id: 'archive', label: 'Antrean & Arsip', icon: Film },
@@ -516,6 +523,14 @@ export default function App() {
                     setActiveTab('results');
                   }}
                   onGoToStations={() => setActiveTab('stations')}
+                  onGoToCameras={() => setActiveTab('cameras')}
+                />
+              )}
+
+              {activeTab === 'unboxing' && (
+                <UnboxingRecorderView
+                  operatorName={user.displayName || user.email?.split('@')[0] || 'Operator'}
+                  cameras={cameras}
                   onGoToCameras={() => setActiveTab('cameras')}
                 />
               )}

@@ -141,3 +141,19 @@ export interface LocalMediaClip {
   snapshots: SnapshotRecord[];
   savedAtIso: string;
 }
+
+export type UnboxingCondition = 'complete' | 'issue';
+
+export interface LocalUnboxingRecord {
+  id: string;
+  orderNumber: string;
+  condition: UnboxingCondition;
+  notes: string;
+  operatorName: string;
+  cameraLabel: string;
+  durationSec: number;
+  snapshots: SnapshotRecord[];
+  videoBlob?: Blob;
+  mimeType?: string;
+  recordedAtIso: string;
+}

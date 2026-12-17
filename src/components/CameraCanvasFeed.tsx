@@ -21,6 +21,8 @@ interface CameraCanvasFeedProps {
   variantIndex?: number;
   onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
   compact?: boolean;
+  orderPrefix?: string;
+  emptyOrderText?: string;
 }
 
 export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
@@ -37,6 +39,8 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
   variantIndex = 0,
   onCanvasReady,
   compact = false,
+  orderPrefix = 'NO. PESANAN',
+  emptyOrderText = 'MENUNGGU SCAN NO. PESANAN',
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -266,8 +270,8 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
                 ? ' [Tokopedia/TikTok]'
                 : '';
             const orderText = orderNumber
-              ? `NO. PESANAN: ${orderNumber}${platformSuffix}`
-              : 'MENUNGGU SCAN NO. PESANAN';
+              ? `${orderPrefix}: ${orderNumber}${platformSuffix}`
+              : emptyOrderText;
             ctx.fillStyle = orderNumber ? '#fbbf24' : '#94a3b8';
             const ordWidth = ctx.measureText(orderText).width;
             ctx.fillText(orderText, w - ordWidth - 12, h - (compact ? 13 : 16));
@@ -290,6 +294,8 @@ export const CameraCanvasFeed: React.FC<CameraCanvasFeedProps> = ({
     syncOffsetMs,
     role,
     compact,
+    orderPrefix,
+    emptyOrderText,
   ]);
 
   return (
